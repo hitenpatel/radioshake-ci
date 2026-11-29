@@ -59,6 +59,7 @@ class WorkflowTests(unittest.TestCase):
                          "Run JVM + Android + Wear regression tests",
                          "Screenshot tour did not run in the public job",
                          "StoreKit storefront test ran and was not skipped",
+                         "Contrast evidence tests ran and passed (A11y-2 ruling 19)",
                          "Secret scan of evidence artifacts", "Upload artifacts"]:
             self.assertIn(required, names)
         self.assertIn("OK — no debug-only", self.jobs["validate"]["steps"][

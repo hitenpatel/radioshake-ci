@@ -768,6 +768,17 @@ jobs:
           fi
           echo "OK - StoreKitStorefrontTests ran and passed"
 
+      - name: Contrast evidence tests ran and passed (A11y-2 ruling 19)
+        run: |
+          set -euo pipefail
+          if [ ! -f src/scripts/check_ios_evidence_tests_ran.py ]; then
+            echo "Source ref predates the evidence test proof, skipping"
+            exit 0
+          fi
+          export PYTHONDONTWRITEBYTECODE=1
+          python3 -m unittest discover -s src/scripts -p test_check_ios_evidence_tests_ran.py
+          python3 src/scripts/check_ios_evidence_tests_ran.py --root src --log /tmp/ios-logs/xctest-unit.log
+
       - name: Record app bundle checksum
         run: |
           set -euo pipefail
