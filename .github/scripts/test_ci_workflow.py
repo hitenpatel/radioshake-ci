@@ -62,6 +62,10 @@ class WorkflowTests(unittest.TestCase):
                          "Contrast evidence tests ran and passed (A11y-2 ruling 19)",
                          "Secret scan of evidence artifacts", "Upload artifacts"]:
             self.assertIn(required, names)
+        proof = next(st for st in self.jobs["validate"]["steps"]
+                     if st.get("name") == "Contrast evidence tests ran and passed (A11y-2 ruling 19)")["run"]
+        self.assertIn("check_ios_evidence_tests_ran.py --root src --log /tmp/ios-logs/xctest-unit.log", proof)
+        self.assertIn("contrast-evidence.json exists but", proof)
         self.assertIn("OK — no debug-only", self.jobs["validate"]["steps"][
             [s.get("name") for s in steps].index("Audit Release binary for debug-only symbols (TASK-136 + TASK-137)")]["run"])
 

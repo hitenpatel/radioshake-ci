@@ -772,9 +772,15 @@ jobs:
         run: |
           set -euo pipefail
           if [ ! -f src/scripts/check_ios_evidence_tests_ran.py ]; then
+            if [ -f src/ios/a11y/contrast-evidence.json ]; then
+              echo "::error::src/ios/a11y/contrast-evidence.json exists but scripts/check_ios_evidence_tests_ran.py is missing"
+              exit 1
+            fi
             echo "Source ref predates the evidence test proof, skipping"
             exit 0
           fi
+          test -f src/scripts/test_check_ios_evidence_tests_ran.py \
+            || { echo "::error::scripts/test_check_ios_evidence_tests_ran.py is missing"; exit 1; }
           export PYTHONDONTWRITEBYTECODE=1
           python3 -m unittest discover -s src/scripts -p test_check_ios_evidence_tests_ran.py
           python3 src/scripts/check_ios_evidence_tests_ran.py --root src --log /tmp/ios-logs/xctest-unit.log
