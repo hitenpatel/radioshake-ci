@@ -1,5 +1,7 @@
 name: promo-capture
 
+run-name: promo-capture ${{ inputs.request_id || github.run_id }}
+
 # Records promo-video flows (.maestro/marketing/video/<flow>.yaml) as screen recordings on the
 # emulator, so promo footage never needs the owner's daily-driver phone. This repo is PUBLIC, so the
 # recordings are never uploaded in clear: they are tarred and encrypted with a random AES-256 key,
@@ -15,6 +17,14 @@ on:
       ref:
         description: Source ref to clone (Forgejo branch or tag)
         default: main
+      flows_ref:
+        description: Ref whose .maestro/ and ci/ are used for the flows and recorder (default empty = same as ref)
+        required: false
+        default: ''
+      request_id:
+        description: Caller correlation id, shown in the run title
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -44,12 +54,18 @@ jobs:
           HOST: ${{ secrets.FORGEJO_HOST }}
           TOKEN: ${{ secrets.FORGEJO_CLONE_TOKEN }}
           REF: ${{ inputs.ref }}
+          FLOWS_REF: ${{ inputs.flows_ref }}
         run: |
           set -eu
           AUTH=$(printf 'oauth2:%s' "$TOKEN" | base64 -w0)
           echo "::add-mask::$AUTH"
           git -c http.extraheader="AUTHORIZATION: basic $AUTH" \
             clone --depth 1 --branch "$REF" "https://${HOST}/hiten/RadioShake.git" src
+          if [ -n "$FLOWS_REF" ] && [ "$FLOWS_REF" != "$REF" ]; then
+            git -c http.extraheader="AUTHORIZATION: basic $AUTH" \
+              -C src fetch --depth 1 origin "$FLOWS_REF"
+            git -C src checkout FETCH_HEAD -- .maestro ci
+          fi
           ! grep -rq "AUTHORIZATION" src/.git/config
           git -C src log -1 --format='source %h %s'
 
@@ -103,6 +119,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/rs-enc src/promo-captures
+          if [ ! -s src/promo-captures/results.txt ] || grep -qiE 'fail|error' src/promo-captures/results.txt; then touch /tmp/rs-failed; fi
           tar -czf /tmp/rs-promo.tgz -C src/promo-captures .
           openssl rand -hex 32 > /tmp/rs-key.hex
           openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass file:/tmp/rs-key.hex \
@@ -123,3 +140,10 @@ jobs:
           path: |
             /tmp/rs-enc/promo.tgz.enc
             /tmp/rs-enc/key.enc
+
+      - name: Fail if any flow failed
+        if: always()
+        run: |
+          # The recorder script exits 0 so the clips of the other flows are still uploaded above;
+          # here the run itself is marked failed.
+          [ ! -f /tmp/rs-failed ] || { echo "::error::at least one flow failed (or no results were produced)"; exit 1; }
