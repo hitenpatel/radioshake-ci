@@ -30,6 +30,7 @@ on:
           - tier1-smoke
           - tier2-features
           - tier3-deep
+          - region-detection
           - r8check
           - auto-instrumentation
           - i18n
