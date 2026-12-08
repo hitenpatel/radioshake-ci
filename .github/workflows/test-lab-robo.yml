@@ -33,12 +33,12 @@ jobs:
     timeout-minutes: 45
     env:
       FIREBASE_PROJECT: radioshake-fbd0d
-      SA_KEY: ${{ secrets.FIREBASE_TEST_LAB_SA_KEY }}
     steps:
       - name: Check the service-account secret
         id: secret
         env:
           EVENT: ${{ github.event_name }}
+          SA_KEY: ${{ secrets.FIREBASE_TEST_LAB_SA_KEY }}
         run: |
           set -eu
           if [ -n "${SA_KEY:-}" ]; then
@@ -78,6 +78,8 @@ jobs:
 
       - name: Sign in to Google Cloud
         if: steps.secret.outputs.present == 'true'
+        env:
+          SA_KEY: ${{ secrets.FIREBASE_TEST_LAB_SA_KEY }}
         run: |
           set -eu
           umask 077
@@ -87,7 +89,7 @@ jobs:
 
       # The crawl script. Kept inline so this one file is the whole job; the
       # same block is what was run by hand from the VM (RAD-223 proof run).
-      # DEVICES overrides the device list; SUMMARY_FILE overrides the summary.
+      # DEVICES overrides the device list; the summary goes to GITHUB_STEP_SUMMARY (stdout when unset).
       - name: Robo crawl on 2 physical Pixels
         if: steps.secret.outputs.present == 'true'
         env:
