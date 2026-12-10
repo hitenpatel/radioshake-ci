@@ -453,7 +453,7 @@ class WorkflowIntegrationTests(unittest.TestCase):
             cls.text = cls.workflow.read_text()
         else:
             cls.text = subprocess.check_output(['git', '-C', str(Path(__file__).parent), 'show', 'HEAD:.github/workflows/ios-shared-validate.yml'], text=True)
-        cls.validate = cls.text.split('  # UI test shards 1..N-1.')[0]
+        cls.validate = cls.text.split('  # JVM, Android and Wear regression tests.')[0]
 
     def step(self, name):
         start = self.validate.index('      - name: ' + name)

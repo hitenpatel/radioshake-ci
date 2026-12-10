@@ -15,13 +15,14 @@
 # 3. Audit Obj-C header: intended symbols present, deny-list absent
 # 4. Swift typecheck against the framework
 # 5. iOS simulator common/debug tests + release logging policy tests
-# 6. Full JVM/Android/Wear regression suite
+# 6. Full JVM/Android/Wear regression suite (on Linux, job jvm-regression)
 #
 # Jobs (the TestFlight gate reads the single job named `validate` and the run
 # conclusion, so the others only add checks and can only turn the run red):
 # - resolve:     pins one commit so every job below validates the same SHA
-# - validate:    everything above plus the unit tests and UI test shard 0
-# - ui-shard-N:  builds the app and runs UI test shard N (N = 1..UI_SHARDS-1)
+# - validate:    everything above except the regression suite, plus the unit tests
+# - jvm-regression: the JVM/Android/Wear regression suite, on Linux
+# - ui-shard-N:  builds the app and runs UI test shard N (N = 0..UI_SHARDS-1)
 # - report-status: posts to Forgejo; success only if validate and all shards succeeded
 # UI classes are split by .github/scripts/shard_ui_tests.py (deterministic, weighted).
 
@@ -58,11 +59,11 @@ env:
   # Allow-list: intended Swift-facing symbols that MUST appear
   HEADER_ALLOW: 'IosSharedFacade|IosStation|IosCancellation|IosErrorCode|IosSharedFacadeTestFactory|IosRegionStatus|IosRegionKind'
 
-  # UI test classes are split across UI_SHARDS jobs by shard_ui_tests.py. Shard 0 runs in
-  # `validate` (which also carries the unit tests and ~33 min of other checks, hence its
-  # small capacity); shards 1..UI_SHARDS-1 run in the ui-shard job matrix.
+  # UI test classes are split across UI_SHARDS jobs by shard_ui_tests.py, all in the ui-shard
+  # matrix. GitHub runs at most 5 macOS jobs at once for this account: 3 shards + validate +
+  # ipad-ui use all 5, so a fourth shard would only queue.
   UI_SHARDS: '3'
-  UI_SHARD_CAPACITIES: '0.25,1,1'
+  UI_SHARD_CAPACITIES: '1,1,1'
 
 jobs:
   # All jobs clone the same commit: the explicit sha input/payload when given,
@@ -123,7 +124,6 @@ jobs:
         /tmp/ios-logs/
         /tmp/ios-app-build.xcresult
         /tmp/ios-app-unit-test.xcresult
-        /tmp/ios-app-test.xcresult
         /tmp/ios-app-build-release.xcresult
         /tmp/ios-app-bundle-sha256.txt
         /tmp/ios-app-bundle-digest.txt
@@ -672,21 +672,8 @@ jobs:
             exit 1
           fi
 
-      # The UI classes are split across jobs (see shard_ui_tests.py). This job runs the unit
-      # bundle plus UI shard 0; ui-shard-N jobs run the rest. The screenshot tour is never run
-      # here: it is excluded from the split AND skipped explicitly.
-      - name: Select this job's UI test classes (shard 0)
-        run: |
-          set -euo pipefail
-          python3 ci/.github/scripts/shard_ui_tests.py \
-            --ui-dir src/ios/UITests/RadioShakeUITests \
-            --shards "$UI_SHARDS" --index 0 --capacities "$UI_SHARD_CAPACITIES" \
-            --weights ci/.github/scripts/ui_test_weights.json \
-            --out /tmp/ui-shard-args.txt | tee /tmp/ios-logs/ui-shard-classes.log
-
-      # Unit tests and UI tests run as two xcodebuild invocations so that only the UI tests get
-      # -retry-tests-on-failure (a unit test that fails once is a real bug, not a timing flake).
-      # The second invocation reuses the first one's derived data, so it only re-links.
+      # Unit tests only: every UI test class runs in the ui-shard matrix. No retry flags here (a
+      # unit test that fails once is a real bug, not a timing flake).
       - name: Run XCTest unit tests (no retry)
         working-directory: src/ios
         run: |
@@ -700,37 +687,6 @@ jobs:
             -resultBundlePath /tmp/ios-app-unit-test.xcresult \
             -only-testing:RadioShakeTests \
             CODE_SIGNING_ALLOWED=NO 2>&1 | tee /tmp/ios-logs/xctest-unit.log
-
-      # GitHub's macOS runners are slow enough that one timing-sensitive UI test fails on almost
-      # every run, at random. xcodebuild re-runs a failed UI test once (-test-iterations 2); a test
-      # that passes on retry leaves this step green and is listed by "Report UI tests that needed a
-      # retry" below. A test that fails both times still fails the step.
-      - name: Run XCTest UI tests (shard 0, retry once)
-        working-directory: src/ios
-        run: |
-          set -euo pipefail
-          ONLY=()
-          while IFS= read -r arg; do ONLY+=("$arg"); done < /tmp/ui-shard-args.txt
-          test "${#ONLY[@]}" -gt 0 || { echo "::error::empty -only-testing list for UI shard 0"; exit 1; }
-          xcodebuild test \
-            -project RadioShake.xcodeproj \
-            -scheme RadioShake \
-            -configuration Debug \
-            -destination "platform=iOS Simulator,OS=${SIM_OS},name=iPhone 17" \
-            -derivedDataPath /tmp/derived-data \
-            -resultBundlePath /tmp/ios-app-test.xcresult \
-            "${ONLY[@]}" \
-            -skip-testing:RadioShakeUITests/ScreenshotTourUITests \
-            -skip-testing:RadioShakeUITests/StoreScreenshotsUITests \
-            -retry-tests-on-failure -test-iterations 2 \
-            CODE_SIGNING_ALLOWED=NO 2>&1 | tee /tmp/ios-logs/xctest.log
-
-      - name: Report UI tests that needed a retry
-        if: always()
-        run: python3 ci/.github/scripts/report_flaky_tests.py --log /tmp/ios-logs/xctest.log --label "validate (UI shard 0)"
-
-      - name: Every selected UI test class ran
-        run: python3 ci/.github/scripts/check_shard_ran.py --args /tmp/ui-shard-args.txt --log /tmp/ios-logs/xctest.log
 
       # The screenshot tour attaches keepAlways screenshots to the result
       # bundle, and this job uploads that bundle to a PUBLIC artifact. The
@@ -1046,32 +1002,6 @@ jobs:
           test -d "$APP" || { echo "::error::probe archive has no app"; exit 1; }
           python3 "$GITHUB_WORKSPACE/ci/.github/scripts/check_widget_archive.py" --project-yml ios/project.yml "$APP"
 
-      # ── Full regression suite ───────────────────────────────────────
-      - name: Run JVM + Android + Wear regression tests
-        working-directory: src
-        run: |
-          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
-          ./gradlew --no-daemon \
-            :shared:jvmTest \
-            :shared:testDebugUnitTest \
-            :shared:testReleaseUnitTest \
-            :app:testDebugUnitTest \
-            :wear:testDebugUnitTest
-          # Phase 1a: SQLDelight migrations must reproduce the latest schema.
-          # Decided by the presence of the first migration file, never by grepping
-          # the task list alone: a missing task or a failing `tasks` run is an error.
-          set -euo pipefail
-          if [ -f shared/src/commonMain/sqldelight/com/radioshake/shared/db/1.sqm ]; then
-            ./gradlew --no-daemon -q :shared:tasks --all > /tmp/shared-tasks.txt
-            grep -q '^verifyCommonMainRadioShakeDatabaseMigration' /tmp/shared-tasks.txt || {
-              echo "::error::1.sqm exists but verifyCommonMainRadioShakeDatabaseMigration task not found"
-              exit 1
-            }
-            ./gradlew --no-daemon :shared:verifyCommonMainRadioShakeDatabaseMigration
-          else
-            echo "No SQLDelight migrations on this commit (1.sqm absent); skipping verification"
-          fi
-
       # ── Record evidence ─────────────────────────────────────────────
       - name: Record validation evidence
         if: always()
@@ -1260,7 +1190,121 @@ jobs:
           # NEVER upload source, local.properties, or gradle caches
           path: ${{ env.EVIDENCE_PATHS }}
 
-  # UI test shards 1..N-1. Same toolchain, clone and secret handling as `validate`
+  # JVM, Android and Wear regression tests. They need no Mac, so they run on Linux and keep 13
+  # minutes off `validate`. Only the clone step holds a token; nothing is uploaded.
+  jvm-regression:
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Clone source from private host
+        id: clone
+        env:
+          HOST: ${{ secrets.FORGEJO_HOST }}
+          TOKEN: ${{ secrets.FORGEJO_CLONE_TOKEN }}
+          REF: ${{ inputs.ref || github.event.client_payload.ref || 'feat/task-7-ios-shared-framework' }}
+          EXPECTED_SHA: ${{ needs.resolve.outputs.sha || inputs.sha || github.event.client_payload.sha || '' }}
+        run: |
+          set -euo pipefail
+          AUTH=$(printf 'oauth2:%s' "$TOKEN" | base64)
+          echo "::add-mask::$AUTH"
+          echo "::add-mask::$TOKEN"
+          echo "::add-mask::$HOST"
+
+          git -c http.extraheader="AUTHORIZATION: basic $AUTH" \
+            clone --depth 1 --branch "$REF" "https://${HOST}/hiten/RadioShake.git" src
+
+          # Verify auth was not persisted
+          if grep -rq "AUTHORIZATION" src/.git/config; then
+            echo "::error::auth header was persisted in src/.git/config"
+            exit 1
+          fi
+
+          HEAD_SHA=$(git -C src rev-parse HEAD)
+
+          # TASK-141 AC #4: when an expected SHA is given, the job must
+          # validate exactly that commit, not whatever the branch tip is now.
+          if [ -n "$EXPECTED_SHA" ]; then
+            if [ "$HEAD_SHA" != "$EXPECTED_SHA" ]; then
+              echo "Branch tip $HEAD_SHA != expected $EXPECTED_SHA; deepening history"
+              # Ancestry needs real history, so unshallow the branch first.
+              if [ "$(git -C src rev-parse --is-shallow-repository)" = "true" ]; then
+                git -C src -c http.extraheader="AUTHORIZATION: basic $AUTH" \
+                  fetch --unshallow origin "$REF" \
+                  || { echo "::error::could not fetch full history of $REF"; exit 1; }
+              fi
+              # If the SHA is still unknown locally, try fetching it directly
+              # (only succeeds when the server allows fetch-by-SHA).
+              if ! git -C src cat-file -e "${EXPECTED_SHA}^{commit}" 2>/dev/null; then
+                git -C src -c http.extraheader="AUTHORIZATION: basic $AUTH" \
+                  fetch --depth 1 origin "$EXPECTED_SHA" 2>/dev/null || true
+              fi
+              FULL_SHA=$(git -C src rev-parse --verify -q "${EXPECTED_SHA}^{commit}" || true)
+              if [ -z "$FULL_SHA" ]; then
+                echo "::error::expected SHA $EXPECTED_SHA does not exist in $REF"
+                exit 1
+              fi
+              # The SHA must belong to the branch, not just exist on the host.
+              if ! git -C src merge-base --is-ancestor "$FULL_SHA" "origin/$REF"; then
+                echo "::error::expected SHA $FULL_SHA is not an ancestor of origin/$REF"
+                exit 1
+              fi
+              git -C src checkout --detach "$FULL_SHA" \
+                || { echo "::error::could not check out $FULL_SHA"; exit 1; }
+              HEAD_SHA=$(git -C src rev-parse HEAD)
+            fi
+            if [ "$HEAD_SHA" != "$(git -C src rev-parse --verify "${EXPECTED_SHA}^{commit}")" ]; then
+              echo "::error::checked-out $HEAD_SHA does not match expected $EXPECTED_SHA"
+              exit 1
+            fi
+          fi
+
+          # Only record the SHA once it is verified, so report-status never
+          # posts success for, or substitutes the branch tip for, a commit
+          # the job did not validate (an unverified run leaves the output
+          # empty and report-status falls back to the requested SHA).
+          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "Cloned $REF at $HEAD_SHA"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3  # v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Ensure Android SDK 36 components
+        run: |
+          set -eu
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" "build-tools;36.0.0" > /dev/null
+
+      - name: Run JVM + Android + Wear regression tests
+        working-directory: src
+        run: |
+          set -euo pipefail
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
+          ./gradlew --no-daemon \
+            :shared:jvmTest \
+            :shared:testDebugUnitTest \
+            :shared:testReleaseUnitTest \
+            :app:testDebugUnitTest \
+            :wear:testDebugUnitTest
+          # Phase 1a: SQLDelight migrations must reproduce the latest schema.
+          # Decided by the presence of the first migration file, never by grepping
+          # the task list alone: a missing task or a failing `tasks` run is an error.
+          set -euo pipefail
+          if [ -f shared/src/commonMain/sqldelight/com/radioshake/shared/db/1.sqm ]; then
+            ./gradlew --no-daemon -q :shared:tasks --all > /tmp/shared-tasks.txt
+            grep -q '^verifyCommonMainRadioShakeDatabaseMigration' /tmp/shared-tasks.txt || {
+              echo "::error::1.sqm exists but verifyCommonMainRadioShakeDatabaseMigration task not found"
+              exit 1
+            }
+            ./gradlew --no-daemon :shared:verifyCommonMainRadioShakeDatabaseMigration
+          else
+            echo "No SQLDelight migrations on this commit (1.sqm absent); skipping verification"
+          fi
+
+  # UI test shards 0..N-1. Same toolchain, clone and secret handling as `validate`
   # (steps below marked identical are compared by test_ci_workflow.py).
   ui-shard:
     name: ui-shard-${{ matrix.shard }}
@@ -1270,7 +1314,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [0, 1, 2]
     env:
       # The secret scan and the upload step both read this list.
       EVIDENCE_PATHS: |
@@ -1446,8 +1490,10 @@ jobs:
             --weights ci/.github/scripts/ui_test_weights.json \
             --out /tmp/ui-shard-args.txt | tee /tmp/ios-logs/ui-shard-classes.log
 
-      # Retry once on failure (see the validate job's UI step); retried-then-passed tests are
-      # listed by "Report UI tests that needed a retry".
+      # GitHub's macOS runners are slow enough that one timing-sensitive UI test fails on almost
+      # every run, at random. xcodebuild re-runs a failed UI test once (-test-iterations 2); a test
+      # that passes on retry leaves this step green and is listed by "Report UI tests that needed a
+      # retry" below. A test that fails both times still fails the step.
       - name: Run XCTest UI tests (shard)
         working-directory: src/ios
         env:
@@ -2164,7 +2210,7 @@ jobs:
   # callback was the penultimate step inside `validate`, a later
   # artifact-upload failure could never influence the posted state.
   report-status:
-    needs: [validate, ui-shard, ipad-ui]
+    needs: [validate, jvm-regression, ui-shard, ipad-ui]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -2178,6 +2224,7 @@ jobs:
           VALIDATE_RESULT: ${{ needs.validate.result }}
           SHARDS_RESULT: ${{ needs.ui-shard.result }}
           IPAD_RESULT: ${{ needs.ipad-ui.result }}
+          JVM_RESULT: ${{ needs.jvm-regression.result }}
         run: |
           set -eu
           echo "::add-mask::$STATUS_TOKEN"
@@ -2190,11 +2237,11 @@ jobs:
 
           # Each result is success|failure|cancelled|skipped (the matrix's is
           # success only when every shard succeeded). Anything other than
-          # success in either job is a red gate: an all-skipped or cancelled
+          # success in any job is a red gate: an all-skipped or cancelled
           # run is not a green run.
-          RESULT="validate=${VALIDATE_RESULT},ui-shards=${SHARDS_RESULT},ipad-ui=${IPAD_RESULT}"
+          RESULT="validate=${VALIDATE_RESULT},ui-shards=${SHARDS_RESULT},ipad-ui=${IPAD_RESULT},jvm=${JVM_RESULT}"
           STATE="failure"
-          if [ "$VALIDATE_RESULT" = "success" ] && [ "$SHARDS_RESULT" = "success" ] && [ "$IPAD_RESULT" = "success" ]; then STATE="success"; fi
+          if [ "$VALIDATE_RESULT" = "success" ] && [ "$SHARDS_RESULT" = "success" ] && [ "$IPAD_RESULT" = "success" ] && [ "$JVM_RESULT" = "success" ]; then STATE="success"; fi
 
           # A status that never reaches Forgejo must fail this job, so a
           # green GitHub run always means Forgejo saw the result.

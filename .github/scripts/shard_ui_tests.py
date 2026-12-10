@@ -13,7 +13,7 @@ partition of the discovered classes (a class missing or in two shards), or if th
 empty. Class names are validated as Swift identifiers before they reach a command line.
 
   shard_ui_tests.py --ui-dir src/ios/UITests/RadioShakeUITests --shards 3 --index 1 \\
-      --capacities 0.25,1,1 --weights .github/scripts/ui_test_weights.json --out /tmp/ui-shard-args.txt
+      --capacities 1,1,1 --weights .github/scripts/ui_test_weights.json --out /tmp/ui-shard-args.txt
 
 Run the unit tests with: python3 -m unittest discover -s .github/scripts
 """

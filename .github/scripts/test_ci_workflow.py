@@ -15,7 +15,8 @@ except ImportError:  # pragma: no cover
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 WORKFLOW = os.path.join(ROOT, ".github", "workflows", "ios-shared-validate.yml")
 VALIDATE_UNIT_STEP = "Run XCTest unit tests (no retry)"
-VALIDATE_UI_STEP = "Run XCTest UI tests (shard 0, retry once)"
+SHARD_UI_STEP = "Run XCTest UI tests (shard)"
+JVM_STEP = "Run JVM + Android + Wear regression tests"
 RETRY_FLAGS = "-retry-tests-on-failure -test-iterations 2"
 IPAD_GUARD = "steps.guard.outputs.has_ipad == 'true'"
 SHARED_STEPS = [
@@ -56,7 +57,6 @@ class WorkflowTests(unittest.TestCase):
         for required in ["Audit Release binary for debug-only symbols (TASK-136 + TASK-137)",
                          "Build iOS app (Release, simulator, unsigned)",
                          "Build iOS app (Release, device, unsigned) (TASK-14)",
-                         "Run JVM + Android + Wear regression tests",
                          "Screenshot tour did not run in the public job",
                          "StoreKit storefront test ran and was not skipped",
                          "Contrast evidence tests ran and passed (A11y-2 ruling 19)",
@@ -90,23 +90,24 @@ class WorkflowTests(unittest.TestCase):
                 a.pop("if", None)
             self.assertEqual(a, b, f"step {name!r} drifted between ui-shard and ipad-ui")
 
-    def test_matrix_covers_shards_1_to_n_minus_1_and_capacities(self):
+    def test_matrix_covers_every_shard_and_capacities(self):
         n = int(self.wf["env"]["UI_SHARDS"])
         caps = self.wf["env"]["UI_SHARD_CAPACITIES"].split(",")
         self.assertEqual(len(caps), n)
-        self.assertEqual(self.jobs["ui-shard"]["strategy"]["matrix"]["shard"], list(range(1, n)))
+        self.assertEqual(self.jobs["ui-shard"]["strategy"]["matrix"]["shard"], list(range(n)))
         self.assertFalse(self.jobs["ui-shard"]["strategy"]["fail-fast"])
 
     def test_report_status_needs_every_test_job_and_requires_all_success(self):
         rs = self.jobs["report-status"]
-        self.assertEqual(sorted(rs["needs"]), ["ipad-ui", "ui-shard", "validate"])
+        self.assertEqual(sorted(rs["needs"]), ["ipad-ui", "jvm-regression", "ui-shard", "validate"])
         self.assertEqual(rs["if"], "always()")
         run = self.steps(rs)["Post status to Forgejo"]["run"]
-        self.assertIn('[ "$VALIDATE_RESULT" = "success" ] && [ "$SHARDS_RESULT" = "success" ] && [ "$IPAD_RESULT" = "success" ]', run)
+        self.assertIn('[ "$VALIDATE_RESULT" = "success" ] && [ "$SHARDS_RESULT" = "success" ] && [ "$IPAD_RESULT" = "success" ] && [ "$JVM_RESULT" = "success" ]', run)
         self.assertEqual(self.steps(rs)["Post status to Forgejo"]["env"]["IPAD_RESULT"], "${{ needs.ipad-ui.result }}")
+        self.assertEqual(self.steps(rs)["Post status to Forgejo"]["env"]["JVM_RESULT"], "${{ needs.jvm-regression.result }}")
 
     def test_every_job_clones_the_pinned_commit(self):
-        for job in ("validate", "ui-shard", "ipad-ui"):
+        for job in ("validate", "jvm-regression", "ui-shard", "ipad-ui"):
             env = self.steps(self.jobs[job])["Clone source from private host"]["env"]
             self.assertTrue(env["EXPECTED_SHA"].startswith("${{ needs.resolve.outputs.sha"), job)
             self.assertIn("resolve", self.jobs[job]["needs"])
@@ -118,9 +119,7 @@ class WorkflowTests(unittest.TestCase):
         run = self.steps(shard)["Run XCTest UI tests (shard)"]["run"]
         self.assertIn("-skip-testing:RadioShakeUITests/ScreenshotTourUITests", run)
         self.assertIn("tee /tmp/ios-logs/xctest.log", run)
-        validate_run = self.steps(self.jobs["validate"])[VALIDATE_UI_STEP]["run"]
-        self.assertNotIn("-only-testing:RadioShakeTests", validate_run)
-        self.assertIn("-skip-testing:RadioShakeUITests/ScreenshotTourUITests", validate_run)
+        self.assertNotIn("-only-testing:RadioShakeTests", run)
         unit_run = self.steps(self.jobs["validate"])[VALIDATE_UNIT_STEP]["run"]
         self.assertIn("-only-testing:RadioShakeTests", unit_run)
         self.assertNotIn("-only-testing:RadioShakeUITests", unit_run)
@@ -128,17 +127,43 @@ class WorkflowTests(unittest.TestCase):
     GUARD = "Screenshot tour did not run in the public job"
 
     def test_only_ui_test_invocations_retry(self):
-        ui = [self.steps(self.jobs["validate"])[VALIDATE_UI_STEP]["run"],
-              self.steps(self.jobs["ui-shard"])["Run XCTest UI tests (shard)"]["run"]]
-        for run in ui:
-            self.assertIn(RETRY_FLAGS, run)
+        self.assertIn(RETRY_FLAGS, self.steps(self.jobs["ui-shard"])[SHARD_UI_STEP]["run"])
         unit = self.steps(self.jobs["validate"])[VALIDATE_UNIT_STEP]["run"]
         self.assertNotIn("-retry-tests-on-failure", unit)
         self.assertNotIn("-test-iterations", unit)
         # No other xcodebuild test invocation may carry retry flags.
         for name, step in self.steps(self.jobs["validate"]).items():
-            if name != VALIDATE_UI_STEP:
-                self.assertNotIn("-retry-tests-on-failure", step.get("run", ""), name)
+            self.assertNotIn("-retry-tests-on-failure", step.get("run", ""), name)
+
+    def test_validate_runs_no_ui_tests(self):
+        for name, step in self.steps(self.jobs["validate"]).items():
+            run = step.get("run", "")
+            self.assertNotIn("shard_ui_tests.py", run, name)
+            self.assertNotIn("check_shard_ran.py", run, name)
+            self.assertNotIn("-only-testing:RadioShakeUITests", run, name)
+            if re.search(r"xcodebuild test\b", run):
+                self.assertEqual(name, VALIDATE_UNIT_STEP)
+
+    def test_mac_jobs_fit_the_account_limit_of_five(self):
+        macs = sum(len(j.get("strategy", {}).get("matrix", {}).get("shard", [0]))
+                   for j in self.jobs.values() if j["runs-on"].startswith("macos"))
+        self.assertLessEqual(macs, 5)
+
+    def test_regression_suite_runs_on_linux_only_and_holds_no_token_after_the_clone(self):
+        job = self.jobs["jvm-regression"]
+        self.assertEqual(job["runs-on"], "ubuntu-latest")
+        self.assertNotIn(JVM_STEP, self.steps(self.jobs["validate"]))
+        run = self.steps(job)[JVM_STEP]["run"]
+        for task in (":shared:jvmTest", ":shared:testDebugUnitTest", ":shared:testReleaseUnitTest",
+                     ":app:testDebugUnitTest", ":wear:testDebugUnitTest",
+                     ":shared:verifyCommonMainRadioShakeDatabaseMigration"):
+            self.assertIn(task, run)
+        self.assertEqual(job["steps"][0], self.steps(self.jobs["ui-shard"])["Clone source from private host"])
+        for st in job["steps"]:
+            self.assertNotIn("if", st)
+            self.assertNotIn("continue-on-error", st)
+        for st in job["steps"][1:]:
+            self.assertNotIn("secrets.", yaml.safe_dump(st), st["name"])
 
     def test_unit_log_and_bundle_are_kept_and_storefront_reads_unit_log(self):
         unit = self.steps(self.jobs["validate"])[VALIDATE_UNIT_STEP]["run"]
@@ -151,19 +176,20 @@ class WorkflowTests(unittest.TestCase):
         for job in ("validate", "ui-shard"):
             self.assertIn("/tmp/ios-logs/xctest*.log", self.steps(self.jobs[job])[self.GUARD]["run"], job)
 
-    def test_both_jobs_report_retried_tests_without_gating_on_success(self):
-        for job in ("validate", "ui-shard"):
-            step = self.steps(self.jobs[job])["Report UI tests that needed a retry"]
-            self.assertEqual(step["if"], "always()")
-            self.assertIn("report_flaky_tests.py --log /tmp/ios-logs/xctest.log", step["run"])
-            self.assertNotIn("continue-on-error", step)
+    def test_shards_report_retried_tests_without_gating_on_success(self):
+        step = self.steps(self.jobs["ui-shard"])["Report UI tests that needed a retry"]
+        self.assertEqual(step["if"], "always()")
+        self.assertIn("report_flaky_tests.py --log /tmp/ios-logs/xctest.log", step["run"])
+        self.assertNotIn("continue-on-error", step)
 
-    def test_both_jobs_skip_the_store_screenshot_class(self):
-        shard = self.steps(self.jobs["ui-shard"])["Run XCTest UI tests (shard)"]["run"]
-        validate = self.steps(self.jobs["validate"])[VALIDATE_UI_STEP]["run"]
-        for run in (shard, validate):
-            self.assertIn("-skip-testing:RadioShakeUITests/ScreenshotTourUITests", run)
-            self.assertIn("-skip-testing:RadioShakeUITests/StoreScreenshotsUITests", run)
+    def test_shards_check_that_every_selected_class_ran(self):
+        run = self.steps(self.jobs["ui-shard"])["Every selected UI test class ran"]["run"]
+        self.assertIn("check_shard_ran.py --args /tmp/ui-shard-args.txt --log /tmp/ios-logs/xctest.log", run)
+
+    def test_shards_skip_the_store_screenshot_class(self):
+        run = self.steps(self.jobs["ui-shard"])[SHARD_UI_STEP]["run"]
+        self.assertIn("-skip-testing:RadioShakeUITests/ScreenshotTourUITests", run)
+        self.assertIn("-skip-testing:RadioShakeUITests/StoreScreenshotsUITests", run)
 
     def test_both_guards_fail_if_the_store_class_ran(self):
         for job in ("validate", "ui-shard"):
