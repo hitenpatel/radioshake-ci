@@ -23,7 +23,7 @@
 # - validate:    everything above except the regression suite, plus the unit tests
 # - jvm-regression: the JVM/Android/Wear regression suite, on Linux
 # - ui-shard-N:  builds the app and runs UI test shard N (N = 0..UI_SHARDS-1)
-# - report-status: posts to Forgejo; success only if validate and all shards succeeded
+# - report-status: posts to Forgejo; success only if every job above succeeded
 # UI classes are split by .github/scripts/shard_ui_tests.py (deterministic, weighted).
 
 name: ios-shared-validate
@@ -753,7 +753,7 @@ jobs:
 
       # ── Release build verification (TASK-149) ───────────────────────
       - name: Build iOS app (Release, simulator, unsigned)
-        # TASK-14: still run after a flaky UI test failure so the privacy audit always reports;
+        # TASK-14: still run after a test failure so the privacy audit always reports;
         # the job stays red because the failed test step already failed it.
         if: ${{ !cancelled() && steps.clone.outcome == 'success' }}
         working-directory: src
@@ -908,7 +908,7 @@ jobs:
           echo "OK — no debug-only symbols and no fixture files in Release binary/bundle"
 
       - name: Build iOS app (Release, device, unsigned) (TASK-14)
-        # TASK-14: still run after a flaky UI test failure so the privacy audit always reports;
+        # TASK-14: still run after a test failure so the privacy audit always reports;
         # the job stays red because the failed test step already failed it.
         if: ${{ !cancelled() && steps.clone.outcome == 'success' }}
         working-directory: src
@@ -938,7 +938,7 @@ jobs:
                   "$PWD/shared/build/XCFrameworks/current/RadioShakeShared.xcframework"
 
       - name: iOS privacy binary audit (TASK-14)
-        # TASK-14: still run after a flaky UI test failure so the privacy audit always reports;
+        # TASK-14: still run after a test failure so the privacy audit always reports;
         # the job stays red because the failed test step already failed it.
         if: ${{ !cancelled() && steps.clone.outcome == 'success' }}
         working-directory: src
@@ -1292,7 +1292,6 @@ jobs:
           # Phase 1a: SQLDelight migrations must reproduce the latest schema.
           # Decided by the presence of the first migration file, never by grepping
           # the task list alone: a missing task or a failing `tasks` run is an error.
-          set -euo pipefail
           if [ -f shared/src/commonMain/sqldelight/com/radioshake/shared/db/1.sqm ]; then
             ./gradlew --no-daemon -q :shared:tasks --all > /tmp/shared-tasks.txt
             grep -q '^verifyCommonMainRadioShakeDatabaseMigration' /tmp/shared-tasks.txt || {
