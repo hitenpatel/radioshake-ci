@@ -73,6 +73,11 @@ OWNER_CHECKS = (
 WHATS_NEW_MAX = 4000
 PRODUCT_RE = re.compile(r"[A-Za-z0-9._-]{1,155}")
 SUBMIT_CONFIRM = "SUBMIT"
+# A submitted review submission reads one of these; READY_FOR_REVIEW is still the draft.
+SUBMISSION_CONFIRMED = frozenset({"WAITING_FOR_REVIEW", "IN_REVIEW", "COMPLETING", "COMPLETE"})
+SUBMIT_POLLS = 6
+SUBMIT_POLL_SECONDS = 10
+ERROR_LIMIT = 400
 # Review submissions that still block a new one (READY_FOR_REVIEW is the open, unsubmitted draft).
 SUBMISSION_OPEN = "READY_FOR_REVIEW"
 SUBMISSION_IN_FLIGHT = ("WAITING_FOR_REVIEW", "IN_REVIEW", "UNRESOLVED_ISSUES", "CANCELING", "COMPLETING")
@@ -426,7 +431,7 @@ def _generic(exc: AscError) -> AscError:
 
 def _clear(exc: AscError) -> AscError:
     """A write failure with Apple's error code, title and detail (scrubbed and cut), for `submit`."""
-    return AscError(scrub(str(exc), 700))
+    return AscError(scrub(str(exc), ERROR_LIMIT))
 
 
 def _withheld(exc: AscError) -> AscError:
@@ -1072,13 +1077,17 @@ class Listing:
         return changes
 
     # -- submit for review -------------------------------------------------
-    def _submit_blockers(self, m: Manifest, s: Snapshot, build: Optional[str]) -> List[str]:
+    def _submit_blockers(self, m: Manifest, s: Snapshot, build: Optional[str],
+                         open_submission: bool = False) -> List[str]:
         why: List[str] = []
         if not s.version:
             return ["no App Store version exists for iOS"]
         state = _state(s.version)
-        if state not in EDITABLE_STATES:
-            why.append(f"version state {scrub(state, 40)} is not editable ({', '.join(sorted(EDITABLE_STATES))})")
+        # A version already attached to an open draft submission reads READY_FOR_REVIEW (a retry after a
+        # failed final PATCH), so that state is accepted only while such a submission exists.
+        allowed = EDITABLE_STATES | ({"READY_FOR_REVIEW"} if open_submission else set())
+        if state not in allowed:
+            why.append(f"version state {scrub(state, 40)} is not editable ({', '.join(sorted(allowed))})")
         if _attrs(s.version).get("versionString") != m.version:
             why.append(f"version string {scrub(str(_attrs(s.version).get('versionString')), 20)} "
                        f"differs from MARKETING_VERSION {m.version}")
@@ -1121,18 +1130,31 @@ class Listing:
                     todo.append((product, versions[0]["id"]))
         return todo, why
 
-    def _item_links(self, submission_id: str) -> Tuple[set, set]:
-        """(App Store version ids, in-app purchase version ids) already on the submission."""
-        versions, iaps = set(), set()
+    def _audit_items(self, submission_id: str, version_id: str, skip_iap: bool) -> Tuple[set, set]:
+        """Read the open submission's items before any write. Returns (App Store version ids, in-app
+        purchase version ids) already on it; raises on anything the run did not intend."""
+        versions, iaps, odd = set(), set(), []
         for item in self._all(f"/v1/reviewSubmissions/{submission_id}/items",
                               {"include": "appStoreVersion,inAppPurchaseVersion"}):
             if _attrs(item).get("state") == "REMOVED":
                 continue
-            rel = item.get("relationships") or {}
-            for name, bucket in (("appStoreVersion", versions), ("inAppPurchaseVersion", iaps)):
-                rid = ((rel.get(name) or {}).get("data") or {}).get("id")
-                if rid:
-                    bucket.add(rid)
+            linked = {name: ((rel or {}).get("data") or {}).get("id")
+                      for name, rel in (item.get("relationships") or {}).items()}
+            linked = {k: v for k, v in linked.items() if v}
+            if list(linked) == ["appStoreVersion"] and linked["appStoreVersion"] == version_id:
+                versions.add(version_id)
+            elif list(linked) == ["inAppPurchaseVersion"]:
+                if skip_iap:
+                    odd.append(f"in-app purchase version {scrub(linked['inAppPurchaseVersion'], 60)}")
+                else:
+                    iaps.add(linked["inAppPurchaseVersion"])
+            else:
+                kind = ", ".join(sorted(scrub(k, 40) for k in linked)) or "unidentified"
+                odd.append(f"item {scrub(str(item.get('id')), 60)} ({kind})")
+        if odd:
+            hint = ("; remove it in the portal and run again" if skip_iap else "; remove it in the portal")
+            raise AscError(f"review submission {submission_id} holds items this run did not intend: "
+                           + ", ".join(odd) + hint + "; nothing was written")
         return versions, iaps
 
     def submit(self, m: Manifest, build: Optional[str] = None, *, confirm: Optional[str] = None,
@@ -1143,18 +1165,6 @@ class Listing:
             raise AscError(f"refusing to submit: pass confirm={SUBMIT_CONFIRM}")
         s = self.snapshot(m)
         app_id = s.app["id"]
-        why = self._submit_blockers(m, s, build)
-        todo: List[Tuple[str, str]] = []
-        if skip_iap:
-            say("in-app purchases: skipped (skip_iap)")
-        elif s.version:
-            todo, iap_why = self._iap_plan(app_id, say)
-            why.extend(iap_why)
-        if why:
-            raise AscError("not ready to submit: " + "; ".join(why))
-        say(f"checks passed: version {m.version} {_state(s.version)}, build "
-            f"{_attrs(s.build).get('version')}, {len(m.attachments)} review attachment(s)")
-
         found = self._all("/v1/reviewSubmissions", {
             "filter[app]": app_id, "filter[platform]": "IOS",
             "filter[state]": ",".join((SUBMISSION_OPEN,) + SUBMISSION_IN_FLIGHT)})
@@ -1163,12 +1173,24 @@ class Listing:
             raise AscError(f"a review submission is already {scrub(str(_attrs(busy[0]).get('state')), 40)}; "
                            "nothing was written")
         open_ones = [x for x in found if _attrs(x).get("state") == SUBMISSION_OPEN]
+        why = self._submit_blockers(m, s, build, bool(open_ones))
+        todo: List[Tuple[str, str]] = []
+        if skip_iap:
+            say("in-app purchases: skipped (skip_iap)")
+        elif s.version:
+            todo, iap_why = self._iap_plan(app_id, say)
+            why.extend(iap_why)
+        if why:
+            raise AscError("not ready to submit: " + "; ".join(why))
         have_versions: set = set()
         have_iaps: set = set()
         if open_ones:
             sid = open_ones[0]["id"]
+            have_versions, have_iaps = self._audit_items(sid, s.version["id"], skip_iap)
+        say(f"checks passed: version {m.version} {_state(s.version)}, build "
+            f"{_attrs(s.build).get('version')}, {len(m.attachments)} review attachment(s)")
+        if open_ones:
             say(f"review submission {sid}: reusing the open one")
-            have_versions, have_iaps = self._item_links(sid)
         else:
             created = self._write("POST", "/v1/reviewSubmissions", self._body(
                 "reviewSubmissions", {"platform": "IOS"}, app=("apps", app_id)), group="submit")
@@ -1194,10 +1216,19 @@ class Listing:
         done = self._write("PATCH", f"/v1/reviewSubmissions/{sid}", {"data": {
             "type": "reviewSubmissions", "id": sid, "attributes": {"submitted": True}}}, group="submit")
         state = _attrs((done or {}).get("data")).get("state")
-        if not state:
+        for attempt in range(SUBMIT_POLLS + 1):
+            if state and state != SUBMISSION_OPEN:
+                break
+            if attempt == SUBMIT_POLLS:
+                break
+            self.asc.sleep(SUBMIT_POLL_SECONDS)
             state = _attrs(self._one(f"/v1/reviewSubmissions/{sid}")).get("state")
-        say(f"review submission {sid}: submitted, state {scrub(str(state or 'UNKNOWN'), 40)}")
-        return str(state or "UNKNOWN")
+        shown = scrub(str(state or "UNKNOWN"), 40)
+        if state not in SUBMISSION_CONFIRMED:
+            say(f"review submission {sid}: submission not confirmed, state {shown}")
+            raise AscError(f"submission not confirmed, state {shown}")
+        say(f"review submission {sid}: submitted, state {shown}")
+        return str(state)
 
 
 def build_listing(bundle_id: str) -> Listing:

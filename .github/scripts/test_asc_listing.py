@@ -1795,13 +1795,95 @@ class SubmitTests(Tree):
         self.assertFalse(any(c[0] == "PATCH" for c in lst.asc.http.calls))
         self.assertEqual(self.w.subs[0]["attributes"]["state"], "READY_FOR_REVIEW")
 
-    def test_the_final_state_is_read_back_when_the_patch_response_has_none(self):
+    def stuck_patch(self, lst, body):
+        lst.asc.http.errors[("PATCH", "/v1/reviewSubmissions/rs1")] = (200, body)
+
+    def test_a_submission_that_stays_a_draft_is_not_confirmed_and_is_polled_a_bounded_number_of_times(self):
         lst = self.lst()
-        sub_before = {"id": "rs1", "attributes": {"platform": "IOS"}}
-        lst.asc.http.errors[("PATCH", "/v1/reviewSubmissions/rs1")] = (200, {"data": sub_before})
+        self.stuck_patch(lst, {"data": {"id": "rs1", "attributes": {"platform": "IOS", "state": "READY_FOR_REVIEW"}}})
+        sleeps = []
+        lst.asc.sleep = sleeps.append
+        with self.assertRaises(t.AscError) as ctx:
+            self.go(lst)
+        self.assertIn("submission not confirmed, state READY_FOR_REVIEW", str(ctx.exception))
+        self.assertEqual(sleeps, [a.SUBMIT_POLL_SECONDS] * a.SUBMIT_POLLS)
+        self.assertNotIn("submitted, state", "\n".join(self.lines))
+
+    def test_no_state_in_the_patch_or_the_read_back_is_not_confirmed(self):
+        lst = self.lst()
+        self.stuck_patch(lst, {"data": {"id": "rs1", "attributes": {"platform": "IOS"}}})
+        orig = self.w.routes
+        def routes():
+            r = orig()
+            r[("GET", "/v1/reviewSubmissions/rs1")] = {"data": {"id": "rs1", "attributes": {}}}
+            return r
+        self.w.routes = routes
+        with self.assertRaises(t.AscError) as ctx:
+            self.go(lst)
+        self.assertIn("submission not confirmed, state UNKNOWN", str(ctx.exception))
+
+    def test_a_later_poll_that_reaches_waiting_for_review_confirms(self):
+        lst = self.lst()
+        self.stuck_patch(lst, {"data": {"id": "rs1", "attributes": {"platform": "IOS"}}})
+        orig = self.w.routes
+        calls = []
+        def routes():
+            r = orig()
+            calls.append(1)
+            state = "WAITING_FOR_REVIEW" if len(calls) > 3 else "READY_FOR_REVIEW"
+            r[("GET", "/v1/reviewSubmissions/rs1")] = {"data": {"id": "rs1", "attributes": {"state": state}}}
+            return r
+        self.w.routes = routes
         _, state = self.go(lst)
-        self.assertEqual(state, "READY_FOR_REVIEW")  # the fake did not move it; the read-back is what is printed
-        self.assertIn("state READY_FOR_REVIEW", "\n".join(self.lines))
+        self.assertEqual(state, "WAITING_FOR_REVIEW")
+
+    def test_an_unexpected_final_state_is_not_confirmed_either(self):
+        lst = self.lst()
+        self.stuck_patch(lst, {"data": {"id": "rs1", "attributes": {"state": "UNRESOLVED_ISSUES"}}})
+        with self.assertRaises(t.AscError) as ctx:
+            self.go(lst)
+        self.assertIn("state UNRESOLVED_ISSUES", str(ctx.exception))
+
+    def open_submission(self, items):
+        self.w.subs = [{"id": "rsOpen", "attributes": {"platform": "IOS", "state": "READY_FOR_REVIEW"}}]
+        self.w.items["rsOpen"] = items
+
+    @staticmethod
+    def item(iid, **linked):
+        return {"id": iid, "attributes": {"state": "READY_FOR_REVIEW"},
+                "relationships": {k: {"data": {"type": k + "s", "id": v}} for k, v in linked.items()}}
+
+    def test_skip_iap_refuses_a_reused_submission_that_already_holds_a_purchase(self):
+        self.open_submission([self.item("i1", appStoreVersion="v1"), self.item("i2", inAppPurchaseVersion="iv-iap1")])
+        self.assertRefused("in-app purchase version iv-iap1", skip_iap=True)
+        self.assertRefused("remove it in the portal", skip_iap=True)
+
+    def test_a_reused_submission_with_an_unrelated_item_is_refused(self):
+        self.open_submission([self.item("i1", appStoreVersion="v1"), self.item("i9", appEvent="ev1")])
+        self.assertRefused("item i9 (appEvent)")
+        self.open_submission([self.item("i1", appStoreVersion="vOther")])
+        self.assertRefused("item i1 (appStoreVersion)", skip_iap=True)
+        self.open_submission([self.item("i1")])  # linkage not returned: cannot be vouched for
+        self.assertRefused("item i1 (unidentified)")
+
+    def test_a_removed_item_does_not_trip_the_audit(self):
+        removed = self.item("i3", appEvent="ev1")
+        removed["attributes"]["state"] = "REMOVED"
+        self.open_submission([removed])
+        lst, state = self.go()
+        self.assertEqual(state, "WAITING_FOR_REVIEW")
+
+    def test_retry_with_the_version_already_ready_for_review_in_an_open_submission_succeeds(self):
+        self.w.version["attributes"]["appStoreState"] = "READY_FOR_REVIEW"
+        self.open_submission([self.item("i1", appStoreVersion="v1"), self.item("i2", inAppPurchaseVersion="iv-iap1")])
+        lst, state = self.go()
+        self.assertEqual(state, "WAITING_FOR_REVIEW")
+        self.assertEqual([(c[0], c[1]) for c in self.writes(lst)], [
+            ("POST", "/v1/reviewSubmissionItems"), ("PATCH", "/v1/reviewSubmissions/rsOpen")])
+
+    def test_ready_for_review_is_refused_when_no_open_submission_exists(self):
+        self.w.version["attributes"]["appStoreState"] = "READY_FOR_REVIEW"
+        self.assertRefused("not editable")
 
     def test_the_submit_group_allows_only_review_submission_writes(self):
         lst = self.lst()
@@ -1855,6 +1937,14 @@ class NewModeMainTests(Tree):
         code, out = self.run_main(["submit", "--src", str(self.root), "--confirm", "SUBMIT"], self.w.live_listing())
         self.assertEqual(code, 1)
         self.assertIn("not ready to submit", out)
+
+    def test_submit_exits_nonzero_when_the_submission_is_not_confirmed(self):
+        lst = self.w.live_listing()
+        lst.asc.http.errors[("PATCH", "/v1/reviewSubmissions/rs1")] = (200, {"data": {
+            "id": "rs1", "attributes": {"state": "READY_FOR_REVIEW"}}})
+        code, out = self.run_main(["submit", "--src", str(self.root), "--confirm", "SUBMIT"], lst)
+        self.assertEqual(code, 1)
+        self.assertIn("submission not confirmed, state READY_FOR_REVIEW", out)
 
     def test_iap_screenshots_mode_prints_actions(self):
         code, out = self.run_main(["iap-screenshots", "--src", str(self.root)], self.w.live_listing())
