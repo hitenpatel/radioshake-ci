@@ -11,12 +11,15 @@ run-name: asc-listing ${{ inputs.mode }} ${{ inputs.sha }}
 # - workflow_dispatch only, dispatched from main, `mode` defaults to the
 #   read-only `plan`.
 # - `plan` accepts a commit on Forgejo main or on the early-review branch;
-#   `apply` and `preflight` accept only a commit on Forgejo main.
+#   every other mode accepts only a commit on Forgejo main.
+# - `iap-screenshots` uploads the in-app purchase review screenshots named in appstore.json.
+#   `submit` puts the version and the unapproved in-app purchases into a review submission and
+#   submits it; it needs the input `confirm` set to SUBMIT and refuses otherwise.
 # - The App Store Connect secrets live only in the `testflight` environment.
 #   The key is written to runner temp (mode 600) after the listing checker
 #   has passed and is removed in an always() step.
 # - Never written by any mode: content rights, age rating, App Privacy, privacy
-#   policy URL, price, availability, phased release, review phone, submission.
+#   policy URL, price, availability, phased release, review phone. Only `submit` submits.
 
 on:
   workflow_dispatch:
@@ -26,7 +29,7 @@ on:
         required: true
         type: string
       mode:
-        description: 'plan and preflight only read App Store Connect; apply writes the listing'
+        description: 'plan and preflight only read App Store Connect; apply writes the listing; iap-screenshots uploads the in-app purchase review screenshots; submit sends the version for review (needs confirm)'
         required: true
         default: plan
         type: choice
@@ -34,6 +37,18 @@ on:
           - plan
           - apply
           - preflight
+          - iap-screenshots
+          - submit
+      confirm:
+        description: 'Type SUBMIT to allow the submit mode (ignored by every other mode)'
+        required: false
+        default: ''
+        type: string
+      skip_iap:
+        description: 'submit only: leave the in-app purchases out of the review submission'
+        required: false
+        default: false
+        type: boolean
       build:
         description: 'Build number to attach or require (optional)'
         required: false
@@ -67,11 +82,17 @@ jobs:
           SHA: ${{ inputs.sha }}
           MODE: ${{ inputs.mode }}
           BUILD: ${{ inputs.build }}
+          CONFIRM: ${{ inputs.confirm }}
         run: |
           set -euo pipefail
           [ "$REF" = "refs/heads/main" ] || { echo "::error::asc-listing must be dispatched from main"; exit 1; }
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be 40 lowercase hex characters"; exit 1; }
-          [[ "$MODE" =~ ^(plan|apply|preflight)$ ]] || { echo "::error::mode must be plan|apply|preflight"; exit 1; }
+          [[ "$MODE" =~ ^(plan|apply|preflight|iap-screenshots|submit)$ ]] \
+            || { echo "::error::mode must be plan|apply|preflight|iap-screenshots|submit"; exit 1; }
+          if [ "$MODE" = "submit" ] && [ "$CONFIRM" != "SUBMIT" ]; then
+            echo "::error::submit needs the confirm input set to SUBMIT"
+            exit 1
+          fi
           if [ -n "$BUILD" ]; then
             [[ "$BUILD" =~ ^[1-9][0-9]{0,8}$ ]] || { echo "::error::build must be a build number"; exit 1; }
           fi
@@ -144,7 +165,7 @@ jobs:
           flags=(--root src)
           SHOT_DIR=$(python3 -c 'import json; print(json.load(open("src/ios/appstore/appstore.json"))["screenshots"]["dir"])')
           case "$MODE" in
-            apply|preflight) flags+=(--submission) ;;
+            apply|preflight|iap-screenshots|submit) flags+=(--submission) ;;
             plan) [ -d "src/$SHOT_DIR" ] || flags+=(--no-screenshots) ;;
           esac
           python3 src/scripts/check_appstore_listing.py "${flags[@]}"
@@ -176,11 +197,19 @@ jobs:
           ASC_BUNDLE_ID: com.radioshake
           MODE: ${{ inputs.mode }}
           BUILD: ${{ inputs.build }}
+          CONFIRM: ${{ inputs.confirm }}
+          SKIP_IAP: ${{ inputs.skip_iap }}
         run: |
           set -euo pipefail
           args=("$MODE" --src "$GITHUB_WORKSPACE/src")
           if [ -n "$BUILD" ]; then
             args+=(--build "$BUILD")
+          fi
+          if [ "$MODE" = "submit" ]; then
+            args+=(--confirm "$CONFIRM")
+            if [ "$SKIP_IAP" = "true" ]; then
+              args+=(--skip-iap)
+            fi
           fi
           "$RUNNER_TEMP/venv/bin/python" "$GITHUB_WORKSPACE/ci/.github/scripts/asc_listing.py" "${args[@]}"
 

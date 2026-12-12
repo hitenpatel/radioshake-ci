@@ -12,13 +12,22 @@ Modes (--src is a checkout of the private source repository)
              Connect returned (names only).
   preflight  Read-only. Exit 0 only when the submission is ready; otherwise print
              the failure reasons. Lists the owner checks it cannot read.
-  apply      Writes the listing (text, review detail, build, screenshots, attachments) and
-             prints only unchanged/updated/created/deleted per field. Idempotent. Refuses
-             any version that is not in an editable state. Uploads go to Apple's reservation
-             hosts only, with no credentials.
+  apply      Writes the listing (text, What's New when whats_new_<version>.txt exists, review
+             detail, build, screenshots, attachments) and prints only
+             unchanged/updated/created/deleted per field. Idempotent. Refuses any version that
+             is not in an editable state. Uploads go to Apple's reservation hosts only, with
+             no credentials.
+  iap-screenshots
+             Creates or replaces each in-app purchase's App Review screenshot from the
+             `iapReviewScreenshots` mapping in appstore.json (productId -> repo path).
+             Idempotent: an identical file (same MD5) is left alone.
+  submit     Needs --confirm SUBMIT. Checks the version is editable with the build and the
+             review attachment in place, opens (or reuses) the app's review submission, adds
+             the App Store version and every in-app purchase that is not yet approved, then
+             submits it. Prints each step and the final state.
 
 Never written by any mode: content rights, age rating, App Privacy, privacy
-policy URL, price, availability, phased release, review phone, submission.
+policy URL, price, availability, phased release, review phone. Only `submit` submits.
 
 Environment: ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_PATH (see asc_testflight.py),
 ASC_BUNDLE_ID (default com.radioshake).
@@ -61,6 +70,16 @@ OWNER_CHECKS = (
     "EU DSA trader status (Business) is not readable through the API: confirm it in the portal.",
     "Review phone value is the owner's; only its presence is checked here.",
 )
+WHATS_NEW_MAX = 4000
+PRODUCT_RE = re.compile(r"[A-Za-z0-9._-]{1,155}")
+SUBMIT_CONFIRM = "SUBMIT"
+# Review submissions that still block a new one (READY_FOR_REVIEW is the open, unsubmitted draft).
+SUBMISSION_OPEN = "READY_FOR_REVIEW"
+SUBMISSION_IN_FLIGHT = ("WAITING_FOR_REVIEW", "IN_REVIEW", "UNRESOLVED_ISSUES", "CANCELING", "COMPLETING")
+# In-app purchase states that go into the submission, that block it, and that are left alone.
+IAP_SUBMIT_STATES = frozenset({"READY_TO_SUBMIT", "DEVELOPER_ACTION_NEEDED", "REJECTED"})
+IAP_BLOCKING_STATES = frozenset({"MISSING_METADATA"})
+IAP_VERSION_EDITABLE = frozenset({"PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW", "REJECTED", "DEVELOPER_REJECTED"})
 LISTING_FIELDS = ("name", "subtitle", "keywords", "promotional_text", "description", "support_url")
 SHOT_NAME_RE = re.compile(r"[0-9]{2}-[A-Za-z0-9._-]+\.jpe?g")
 BUNDLE_RE = re.compile(r"[A-Za-z0-9.-]{1,155}")
@@ -91,12 +110,24 @@ _WRITE_RULES = tuple((method, re.compile(pattern)) for method, pattern in (
     ("PATCH", rf"/v1/appScreenshots/{_ID}"),
     ("DELETE", rf"/v1/appScreenshots/{_ID}"),
 ))
+# `iap-screenshots` and `submit` each get their own allow-list; `apply` can never reach these paths.
+_IAP_RULES = tuple((method, re.compile(pattern)) for method, pattern in (
+    ("POST", r"/v1/inAppPurchaseAppStoreReviewScreenshots"),
+    ("PATCH", rf"/v1/inAppPurchaseAppStoreReviewScreenshots/{_ID}"),
+    ("DELETE", rf"/v1/inAppPurchaseAppStoreReviewScreenshots/{_ID}"),
+))
+_SUBMIT_RULES = tuple((method, re.compile(pattern)) for method, pattern in (
+    ("POST", r"/v1/reviewSubmissions"),
+    ("PATCH", rf"/v1/reviewSubmissions/{_ID}"),
+    ("POST", r"/v1/reviewSubmissionItems"),
+))
+_RULES = {"listing": _WRITE_RULES, "iap": _IAP_RULES, "submit": _SUBMIT_RULES}
 # JSON:API type -> (attributes, relationships) a write body may carry. Content rights, age rating,
 # privacy URLs, the review phone, price, availability and phased release are deliberately absent.
 _WRITE_TYPES = {
     "appStoreVersions": ({"platform", "versionString", "releaseType", "copyright"}, {"app"}),
-    "appStoreVersionLocalizations": ({"locale", "description", "keywords", "promotionalText", "supportUrl"},
-                                     {"appStoreVersion"}),
+    "appStoreVersionLocalizations": ({"locale", "description", "keywords", "promotionalText", "supportUrl",
+                                      "whatsNew"}, {"appStoreVersion"}),
     "appInfoLocalizations": ({"locale", "name", "subtitle"}, {"appInfo"}),
     "appInfos": (set(), {"primaryCategory"}),
     "appStoreReviewDetails": ({"contactFirstName", "contactLastName", "contactEmail", "demoAccountRequired",
@@ -105,11 +136,23 @@ _WRITE_TYPES = {
                                   {"appStoreReviewDetail"}),
     "appScreenshotSets": ({"screenshotDisplayType"}, {"appStoreVersionLocalization"}),
     "appScreenshots": ({"fileName", "fileSize", "uploaded", "sourceFileChecksum"}, {"appScreenshotSet"}),
+    "inAppPurchaseAppStoreReviewScreenshots": ({"fileName", "fileSize", "uploaded", "sourceFileChecksum"},
+                                               {"inAppPurchaseV2"}),
+    "reviewSubmissions": ({"platform", "submitted"}, {"app"}),
+    "reviewSubmissionItems": (set(), {"reviewSubmission", "appStoreVersion", "inAppPurchaseVersion"}),
 }
 _HTTP_HEAD_RE = re.compile(r"^[A-Z]+ /[^ ]* -> HTTP [0-9]{3}")
 _ERROR_CODE_RE = re.compile(r"[A-Z][A-Z0-9_]*(?:\.[A-Za-z0-9_]+)*")
 LOCALIZATION_FIELDS = (("description", "description"), ("keywords", "keywords"),
                        ("promotionalText", "promotional_text"), ("supportUrl", "support_url"))
+
+
+def loc_wanted(m: "Manifest") -> List[Tuple[str, str]]:
+    """Version-localization attributes the repo owns; What's New only when this version has a file."""
+    out = [(api, m.fields[key]) for api, key in LOCALIZATION_FIELDS]
+    if m.whats_new is not None:
+        out.append(("whatsNew", m.whats_new))
+    return out
 
 
 class PageError(Exception):
@@ -133,6 +176,10 @@ class Manifest:
     fields: Dict[str, str]
     # The submitted source has song recognition (Phase 4b, `ios/App/SongId/`), so the privacy policy must name ShazamKit.
     recognition: bool = False
+    # whats_new_<version>.txt next to the listing files; None for a first version (no file).
+    whats_new: Optional[str] = None
+    # (productId, screenshot path) from appstore.json `iapReviewScreenshots`, in file order.
+    iap_screenshots: Tuple[Tuple[str, pathlib.Path], ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -193,6 +240,23 @@ def load_manifest(src_root: pathlib.Path) -> Manifest:
         if not path.is_file():
             raise ValueError("a review attachment file is missing")
         attachment_paths.append(path)
+    whats_new: Optional[str] = None
+    whats_new_path = listing_dir / f"whats_new_{version}.txt"
+    if whats_new_path.is_file():
+        whats_new = _text(whats_new_path, "what's new text")
+        if not whats_new:
+            raise ValueError("the what's new text is empty")
+        if len(whats_new) > WHATS_NEW_MAX:
+            raise ValueError(f"the what's new text is {len(whats_new)} characters (limit {WHATS_NEW_MAX})")
+    iap_raw = data.get("iapReviewScreenshots")
+    iap_shots: List[Tuple[str, pathlib.Path]] = []
+    if iap_raw is not None:
+        if not isinstance(iap_raw, dict) or not iap_raw:
+            raise ValueError("appstore.json iapReviewScreenshots must be a non-empty object")
+        for product, rel in iap_raw.items():
+            if not PRODUCT_RE.fullmatch(str(product)) or not isinstance(rel, str) or not rel:
+                raise ValueError("appstore.json iapReviewScreenshots has a malformed entry")
+            iap_shots.append((product, _file(root, rel, "iapReviewScreenshots")))
     shot_dir = _file(root, _need(data, "screenshots", "dir"), "screenshots.dir")
     shots = tuple(sorted(p for p in shot_dir.iterdir() if p.is_file() and SHOT_NAME_RE.fullmatch(p.name))) \
         if shot_dir.is_dir() else ()
@@ -203,7 +267,8 @@ def load_manifest(src_root: pathlib.Path) -> Manifest:
         review_email=_need(data, "review", "email"),
         notes=_text(_file(root, _need(data, "review", "notesPath"), "notesPath"), "review notes"),
         attachments=tuple(attachment_paths), display_type=_need(data, "screenshots", "displayType"),
-        screenshots=shots, fields=fields, recognition=(root / "ios" / "App" / "SongId").is_dir())
+        screenshots=shots, fields=fields, recognition=(root / "ios" / "App" / "SongId").is_dir(),
+        whats_new=whats_new, iap_screenshots=tuple(iap_shots))
 
 
 def md5_hex(path: pathlib.Path) -> str:
@@ -359,6 +424,11 @@ def _generic(exc: AscError) -> AscError:
     return AscError(_ID_RE.sub("{id}", str(exc)))
 
 
+def _clear(exc: AscError) -> AscError:
+    """A write failure with Apple's error code, title and detail (scrubbed and cut), for `submit`."""
+    return AscError(scrub(str(exc), 700))
+
+
 def _withheld(exc: AscError) -> AscError:
     """A write failure for the public log: method, path, status and Apple's error codes only.
 
@@ -476,8 +546,8 @@ class Listing:
             wrong = build is not None and _attrs(s.build).get("version") != build
             out.append(Change("appStoreVersion", "build", "updated" if wrong else "unchanged"))
         loc = _attrs(s.loc)
-        for field, key in LOCALIZATION_FIELDS:
-            self._cmp(out, "appStoreVersionLocalization", field, bool(s.loc), loc.get(field), m.fields[key])
+        for field, local in loc_wanted(m):
+            self._cmp(out, "appStoreVersionLocalization", field, bool(s.loc), loc.get(field), local)
         info_loc = _attrs(s.info_loc)
         for field in ("name", "subtitle"):
             self._cmp(out, "appInfoLocalization", field, bool(s.info_loc), info_loc.get(field), m.fields[field])
@@ -587,8 +657,8 @@ class Listing:
             why.append(f"no {m.locale} version localization")
         else:
             loc = _attrs(s.loc)
-            for field, key in LOCALIZATION_FIELDS:
-                if _norm(loc.get(field)) != _norm(m.fields[key]):
+            for field, local in loc_wanted(m):
+                if _norm(loc.get(field)) != _norm(local):
                     why.append(f"{field} differs from the repo")
         if not s.info_loc:
             why.append(f"no {m.locale} app information localization")
@@ -707,18 +777,19 @@ class Listing:
             res = self._one(path) or {}
         raise AscError(scrub(f"{name} did not finish processing in time", 200))
 
-    def _upload(self, kind: str, path: pathlib.Path, **parent: Tuple[str, str]) -> str:
+    def _upload(self, kind: str, path: pathlib.Path, *, group: str = "listing",
+                **parent: Tuple[str, str]) -> str:
         """Reserve, upload the parts, commit with the MD5 checksum, wait for COMPLETE. Returns the id."""
         data = path.read_bytes()
         created = self._write("POST", f"/v1/{kind}", self._body(
-            kind, {"fileName": path.name, "fileSize": len(data)}, **parent))
+            kind, {"fileName": path.name, "fileSize": len(data)}, **parent), group=group)
         res = (created or {}).get("data") or {}
         rid = res.get("id")
         if not rid:
             raise AscError("the upload reservation has no id")
         upload_operations(_attrs(res).get("uploadOperations") or [], data, self.upload_http)
         done = self._write("PATCH", f"/v1/{kind}/{rid}", self._patch_body(
-            kind, rid, {"uploaded": True, "sourceFileChecksum": hashlib.md5(data).hexdigest()}))
+            kind, rid, {"uploaded": True, "sourceFileChecksum": hashlib.md5(data).hexdigest()}), group=group)
         self._settle(f"/v1/{kind}/{rid}", (done or {}).get("data"), path.name)
         return rid
 
@@ -758,9 +829,9 @@ class Listing:
         return ids, touched
 
     @staticmethod
-    def _check_write(method: str, path: str, body: Any) -> None:
-        if not any(m == method and rx.fullmatch(path) for m, rx in _WRITE_RULES):
-            raise AscError("refusing a write outside the listing allow-list")
+    def _check_write(method: str, path: str, body: Any, group: str = "listing") -> None:
+        if not any(m == method and rx.fullmatch(path) for m, rx in _RULES.get(group, ())):
+            raise AscError(f"refusing a write outside the {group} allow-list")
         if method == "DELETE":
             if body is not None:
                 raise AscError("refusing a DELETE with a body")
@@ -780,12 +851,15 @@ class Listing:
         if not set(data.get("attributes") or {}) <= attrs_ok or not set(data.get("relationships") or {}) <= rels_ok:
             raise AscError("refusing a write that carries a field outside the listing")
 
-    def _write(self, method: str, path: str, body: Any = None, ok: tuple = (200, 201, 204)) -> Optional[Dict[str, Any]]:
-        self._check_write(method, path, body)
+    def _write(self, method: str, path: str, body: Any = None, ok: tuple = (200, 201, 204),
+               group: str = "listing") -> Optional[Dict[str, Any]]:
+        self._check_write(method, path, body, group)
         try:
             return self.asc.request(method, path, body=body, ok=ok)
         except AscError as exc:
-            raise _withheld(exc) from None
+            # `submit` carries only ids, states and fixed attribute names, so Apple's error detail is safe
+            # (and needed) in the log. Every other group may carry listing text and withholds it.
+            raise (_clear(exc) if group == "submit" else _withheld(exc)) from None
 
     @staticmethod
     def _pending(current: Optional[Dict[str, Any]], wanted: List[Tuple[str, Any]]) -> Dict[str, Any]:
@@ -890,8 +964,8 @@ class Listing:
                         {"data": {"type": "builds", "id": chosen["id"]}})
             changes.append(Change("appStoreVersion", "build", "updated" if s.build else "created"))
 
-        loc_wanted = [(api, m.fields[key]) for api, key in LOCALIZATION_FIELDS]
-        pending = self._pending(s.loc, loc_wanted)
+        wanted_loc = loc_wanted(m)
+        pending = self._pending(s.loc, wanted_loc)
         if s.loc is None:
             created = self._write("POST", "/v1/appStoreVersionLocalizations", self._body(
                 "appStoreVersionLocalizations", {"locale": m.locale, **pending},
@@ -904,7 +978,7 @@ class Listing:
             if pending:
                 self._write("PATCH", f"/v1/appStoreVersionLocalizations/{loc_id}",
                             self._patch_body("appStoreVersionLocalizations", loc_id, pending))
-        self._record(changes, "appStoreVersionLocalization", s.loc, loc_wanted, pending)
+        self._record(changes, "appStoreVersionLocalization", s.loc, wanted_loc, pending)
 
         pending = self._pending(s.info_loc, info_wanted)
         if s.info_loc is None:
@@ -963,6 +1037,168 @@ class Listing:
         changes.append(Change("appScreenshotSet", "order", "unchanged" if current == order else "updated"))
         return changes
 
+    # -- in-app purchase review screenshots --------------------------------
+    def _iaps(self, app_id: str) -> List[Dict[str, Any]]:
+        return self._all(f"/v1/apps/{app_id}/inAppPurchasesV2")
+
+    def iap_screenshots(self, m: Manifest) -> List[Change]:
+        """Create or replace each mapped in-app purchase's App Review screenshot. An identical file
+        (same MD5, delivery COMPLETE) is left alone, so a second run writes nothing."""
+        if not m.iap_screenshots:
+            raise AscError("appstore.json has no iapReviewScreenshots mapping")
+        for product, path in m.iap_screenshots:
+            if not path.is_file():
+                raise AscError(f"the review screenshot file for {scrub(product, 80)} is missing")
+        app_id = self._app()["id"]
+        by_product = {_attrs(x).get("productId"): x for x in self._iaps(app_id)}
+        absent = [product for product, _ in m.iap_screenshots if product not in by_product]
+        if absent:
+            raise AscError("no in-app purchase for product id(s): " + scrub(", ".join(absent), 200))
+        kind = "inAppPurchaseAppStoreReviewScreenshots"
+        changes: List[Change] = []
+        for product, path in m.iap_screenshots:
+            iid = by_product[product]["id"]
+            current = self._one(f"/v2/inAppPurchases/{iid}/appStoreReviewScreenshot")
+            if current and _attrs(current).get("sourceFileChecksum") == md5_hex(path) \
+                    and _delivery(current) in ("COMPLETE", "UPLOAD_COMPLETE"):
+                if _delivery(current) != "COMPLETE":
+                    self._settle(f"/v1/{kind}/{current['id']}", current, path.name)
+                changes.append(Change("inAppPurchaseReviewScreenshot", product, "unchanged"))
+                continue
+            if current:
+                self._write("DELETE", f"/v1/{kind}/{current['id']}", group="iap")
+            self._upload(kind, path, group="iap", inAppPurchaseV2=("inAppPurchases", iid))
+            changes.append(Change("inAppPurchaseReviewScreenshot", product, "updated" if current else "created"))
+        return changes
+
+    # -- submit for review -------------------------------------------------
+    def _submit_blockers(self, m: Manifest, s: Snapshot, build: Optional[str]) -> List[str]:
+        why: List[str] = []
+        if not s.version:
+            return ["no App Store version exists for iOS"]
+        state = _state(s.version)
+        if state not in EDITABLE_STATES:
+            why.append(f"version state {scrub(state, 40)} is not editable ({', '.join(sorted(EDITABLE_STATES))})")
+        if _attrs(s.version).get("versionString") != m.version:
+            why.append(f"version string {scrub(str(_attrs(s.version).get('versionString')), 20)} "
+                       f"differs from MARKETING_VERSION {m.version}")
+        if not s.build:
+            why.append("no build is attached to the version")
+        else:
+            b = _attrs(s.build)
+            if b.get("processingState") != "VALID":
+                why.append(f"the attached build is {scrub(str(b.get('processingState')), 30)}, not VALID")
+            if build is not None and b.get("version") != build:
+                why.append(f"the attached build {scrub(str(b.get('version')), 12)} is not the requested build "
+                           f"{scrub(build, 12)}")
+        remote = {_attrs(x).get("fileName"): x for x in s.attachments}
+        for path in m.attachments:
+            hit = remote.get(path.name)
+            if hit is None:
+                why.append(f"review attachment {path.name} is missing")
+            elif _delivery(hit) != "COMPLETE":
+                why.append(f"review attachment {path.name} is {_delivery(hit)}, not COMPLETE")
+        return why
+
+    def _iap_plan(self, app_id: str, say: Any) -> Tuple[List[Tuple[str, str]], List[str]]:
+        """(productId, in-app purchase version id) to add to the submission, and blocking reasons."""
+        todo: List[Tuple[str, str]] = []
+        why: List[str] = []
+        for iap in sorted(self._iaps(app_id), key=lambda x: str(_attrs(x).get("productId"))):
+            product, state = str(_attrs(iap).get("productId")), str(_attrs(iap).get("state"))
+            if state in IAP_BLOCKING_STATES:
+                why.append(f"in-app purchase {scrub(product, 80)} is {scrub(state, 40)}")
+            elif state not in IAP_SUBMIT_STATES:
+                say(f"in-app purchase {scrub(product, 80)}: {scrub(state, 40)}, not added")
+                continue
+            else:
+                versions = [v for v in self._all(f"/v2/inAppPurchases/{iap['id']}/versions")
+                            if _attrs(v).get("state") in IAP_VERSION_EDITABLE]
+                versions.sort(key=lambda v: int(_attrs(v).get("version") or 0), reverse=True)
+                if not versions:
+                    why.append(f"in-app purchase {scrub(product, 80)} has no editable version")
+                else:
+                    todo.append((product, versions[0]["id"]))
+        return todo, why
+
+    def _item_links(self, submission_id: str) -> Tuple[set, set]:
+        """(App Store version ids, in-app purchase version ids) already on the submission."""
+        versions, iaps = set(), set()
+        for item in self._all(f"/v1/reviewSubmissions/{submission_id}/items",
+                              {"include": "appStoreVersion,inAppPurchaseVersion"}):
+            if _attrs(item).get("state") == "REMOVED":
+                continue
+            rel = item.get("relationships") or {}
+            for name, bucket in (("appStoreVersion", versions), ("inAppPurchaseVersion", iaps)):
+                rid = ((rel.get(name) or {}).get("data") or {}).get("id")
+                if rid:
+                    bucket.add(rid)
+        return versions, iaps
+
+    def submit(self, m: Manifest, build: Optional[str] = None, *, confirm: Optional[str] = None,
+               skip_iap: bool = False, say: Any = print) -> str:
+        """Put the version (and the unapproved in-app purchases) into a review submission and submit it.
+        Every refusal happens before the first write. Returns the final review submission state."""
+        if confirm != SUBMIT_CONFIRM:
+            raise AscError(f"refusing to submit: pass confirm={SUBMIT_CONFIRM}")
+        s = self.snapshot(m)
+        app_id = s.app["id"]
+        why = self._submit_blockers(m, s, build)
+        todo: List[Tuple[str, str]] = []
+        if skip_iap:
+            say("in-app purchases: skipped (skip_iap)")
+        elif s.version:
+            todo, iap_why = self._iap_plan(app_id, say)
+            why.extend(iap_why)
+        if why:
+            raise AscError("not ready to submit: " + "; ".join(why))
+        say(f"checks passed: version {m.version} {_state(s.version)}, build "
+            f"{_attrs(s.build).get('version')}, {len(m.attachments)} review attachment(s)")
+
+        found = self._all("/v1/reviewSubmissions", {
+            "filter[app]": app_id, "filter[platform]": "IOS",
+            "filter[state]": ",".join((SUBMISSION_OPEN,) + SUBMISSION_IN_FLIGHT)})
+        busy = [x for x in found if _attrs(x).get("state") in SUBMISSION_IN_FLIGHT]
+        if busy:
+            raise AscError(f"a review submission is already {scrub(str(_attrs(busy[0]).get('state')), 40)}; "
+                           "nothing was written")
+        open_ones = [x for x in found if _attrs(x).get("state") == SUBMISSION_OPEN]
+        have_versions: set = set()
+        have_iaps: set = set()
+        if open_ones:
+            sid = open_ones[0]["id"]
+            say(f"review submission {sid}: reusing the open one")
+            have_versions, have_iaps = self._item_links(sid)
+        else:
+            created = self._write("POST", "/v1/reviewSubmissions", self._body(
+                "reviewSubmissions", {"platform": "IOS"}, app=("apps", app_id)), group="submit")
+            sid = ((created or {}).get("data") or {}).get("id")
+            if not sid:
+                raise AscError("the created review submission has no id")
+            say(f"review submission {sid}: created")
+
+        def add(label: str, relation: str, rtype: str, rid: str, present: set) -> None:
+            if rid in present:
+                say(f"item {label}: already on the submission")
+                return
+            self._write("POST", "/v1/reviewSubmissionItems", {"data": {
+                "type": "reviewSubmissionItems", "relationships": {
+                    "reviewSubmission": {"data": {"type": "reviewSubmissions", "id": sid}},
+                    relation: {"data": {"type": rtype, "id": rid}}}}}, group="submit")
+            say(f"item {label}: added")
+
+        add(f"appStoreVersion {m.version}", "appStoreVersion", "appStoreVersions", s.version["id"], have_versions)
+        for product, version_id in todo:
+            add(f"inAppPurchase {scrub(product, 80)}", "inAppPurchaseVersion", "inAppPurchaseVersions",
+                version_id, have_iaps)
+        done = self._write("PATCH", f"/v1/reviewSubmissions/{sid}", {"data": {
+            "type": "reviewSubmissions", "id": sid, "attributes": {"submitted": True}}}, group="submit")
+        state = _attrs((done or {}).get("data")).get("state")
+        if not state:
+            state = _attrs(self._one(f"/v1/reviewSubmissions/{sid}")).get("state")
+        say(f"review submission {sid}: submitted, state {scrub(str(state or 'UNKNOWN'), 40)}")
+        return str(state or "UNKNOWN")
+
 
 def build_listing(bundle_id: str) -> Listing:
     def need(name: str) -> str:
@@ -980,6 +1216,8 @@ def _summary(m: Manifest) -> List[str]:
     for name in LISTING_FIELDS:
         value = m.fields[name]
         lines.append(f"{name}: {len(value)} chars sha256:{hashlib.sha256(value.encode()).hexdigest()[:8]}")
+    if m.whats_new is not None:
+        lines.append(f"whats_new: {len(m.whats_new)} chars sha256:{hashlib.sha256(m.whats_new.encode()).hexdigest()[:8]}")
     lines.append(f"notes: {len(m.notes)} chars sha256:{hashlib.sha256(m.notes.encode()).hexdigest()[:8]}")
     lines.append(f"version {m.version}; {len(m.screenshots)} screenshots; {len(m.attachments)} attachments")
     return lines
@@ -987,15 +1225,21 @@ def _summary(m: Manifest) -> List[str]:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("mode", choices=["plan", "preflight", "apply"])
+    parser.add_argument("mode", choices=["plan", "preflight", "apply", "iap-screenshots", "submit"])
     parser.add_argument("--src", required=True)
     parser.add_argument("--build")
+    parser.add_argument("--confirm", default="", help="submit only: must be SUBMIT")
+    parser.add_argument("--skip-iap", action="store_true",
+                        help="submit only: leave the in-app purchases out of the review submission")
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return 0 if exc.code in (0, None) else 2
     if args.build is not None and not BUILD_RE.fullmatch(args.build):
         print("invalid --build", file=sys.stderr)
+        return 2
+    if args.mode == "submit" and args.confirm != SUBMIT_CONFIRM:
+        print(f"refusing to submit: pass --confirm {SUBMIT_CONFIRM}", file=sys.stderr)
         return 2
     src = pathlib.Path(args.src)
     if not src.is_dir():
@@ -1017,6 +1261,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.mode == "apply":
             for change in listing.apply(manifest, args.build):
                 print(f"{change.resource}.{change.field}: {change.action}")
+            return 0
+        if args.mode == "iap-screenshots":
+            for change in listing.iap_screenshots(manifest):
+                print(f"{change.resource}.{change.field}: {change.action}")
+            return 0
+        if args.mode == "submit":
+            listing.submit(manifest, args.build, confirm=args.confirm, skip_iap=args.skip_iap)
             return 0
         snap = listing.snapshot(manifest)
         if args.mode == "plan":

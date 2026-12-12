@@ -865,8 +865,11 @@ class AscListingWorkflowTests(unittest.TestCase):
         on = self.wf.get("on", self.wf.get(True))
         self.assertEqual(list(on), ["workflow_dispatch"])
         inputs = on["workflow_dispatch"]["inputs"]
-        self.assertEqual(sorted(inputs), ["build", "mode", "sha"])
-        self.assertEqual(inputs["mode"]["options"], ["plan", "apply", "preflight"])
+        self.assertEqual(sorted(inputs), ["build", "confirm", "mode", "sha", "skip_iap"])
+        self.assertEqual(inputs["mode"]["options"], ["plan", "apply", "preflight", "iap-screenshots", "submit"])
+        self.assertEqual(inputs["confirm"]["default"], "")
+        self.assertFalse(inputs["confirm"].get("required", False))
+        self.assertIs(inputs["skip_iap"]["default"], False)
         self.assertEqual(inputs["mode"]["default"], "plan")
         self.assertTrue(inputs["sha"]["required"])
         self.assertFalse(inputs["build"].get("required", False))
@@ -898,6 +901,19 @@ class AscListingWorkflowTests(unittest.TestCase):
         self.assertIn("[1-9][0-9]{0,8}", run)
         self.assertLess(self.index("Require a dispatch from main and valid inputs"),
                         self.index("Clone source at the requested commit"))
+
+    def test_submit_needs_the_confirm_input_and_only_submit_gets_it(self):
+        check = self.step("Require a dispatch from main and valid inputs")
+        self.assertEqual(check["env"]["CONFIRM"], "${{ inputs.confirm }}")
+        self.assertIn('"$MODE" = "submit"', check["run"])
+        self.assertIn('"$CONFIRM" != "SUBMIT"', check["run"])
+        run = self.step("Run listing script")["run"]
+        self.assertIn('--confirm "$CONFIRM"', run)
+        self.assertLess(run.index('"$MODE" = "submit"'), run.index("--confirm"))
+        self.assertIn("--skip-iap", run)
+        for mode in ("iap-screenshots", "submit"):  # same source rules as apply: Forgejo main only
+            self.assertIn(mode, self.step("Check listing files (fail closed)")["run"])
+        self.assertNotIn("iap-screenshots", self.step("Clone source at the requested commit")["run"])
 
     def test_branch_rule_plan_accepts_feature_branch_others_only_main(self):
         step = self.step("Clone source at the requested commit")

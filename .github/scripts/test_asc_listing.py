@@ -1385,5 +1385,485 @@ class MainTests(Tree):
         self.assertNotIn("Bearer", out)
 
 
+# ---------------------------------------------------------------------------
+# What's New, in-app purchase review screenshots, submit for review
+# ---------------------------------------------------------------------------
+WHATS_NEW = "FAKE-WHATS-NEW-4410 fresh things"
+PRODUCTS = {"com.fake.pro": "iap/pro.png", "com.fake.trial": "iap/pro.png", "com.fake.tip": "iap/tip.png"}
+
+
+def add_whats_new(root: pathlib.Path, version: str = "1.0.0", text: str = WHATS_NEW) -> None:
+    (root / "ios" / "appstore" / "listing" / "en-GB" / f"whats_new_{version}.txt").write_text(
+        text + "\n", encoding="utf-8")
+
+
+def add_iap_mapping(root: pathlib.Path) -> None:
+    path = root / "ios" / "appstore" / "appstore.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["iapReviewScreenshots"] = PRODUCTS
+    path.write_text(json.dumps(data), encoding="utf-8")
+    (root / "iap").mkdir()
+    (root / "iap" / "pro.png").write_bytes(b"png-pro-bytes")
+    (root / "iap" / "tip.png").write_bytes(b"png-tip-bytes")
+
+
+class SubmitWorld(World):
+    """World plus in-app purchases, their review screenshots and review submissions."""
+
+    def __init__(self, m):
+        super().__init__(m)
+        self.iaps = [
+            {"id": "iap1", "attributes": {"productId": "com.fake.pro", "state": "READY_TO_SUBMIT"}},
+            {"id": "iap2", "attributes": {"productId": "com.fake.trial", "state": "READY_TO_SUBMIT"}},
+            {"id": "iap3", "attributes": {"productId": "com.fake.tip", "state": "APPROVED"}}]
+        self.iap_versions = {i["id"]: [{"id": "iv-" + i["id"], "attributes": {
+            "version": 1, "state": "PREPARE_FOR_SUBMISSION"}}] for i in self.iaps}
+        self.iap_shot = {}
+        self.subs = []
+        self.items = {}
+
+    def _find_asset(self, rid):
+        return next((x for x in self.iap_shot.values() if x["id"] == rid), None) or super()._find_asset(rid)
+
+    def poll_asset(self, path):
+        hit = re.fullmatch(r"/v1/inAppPurchaseAppStoreReviewScreenshots/([^/]+)", path)
+        if hit:
+            return self._find_asset(hit.group(1))
+        return super().poll_asset(path)
+
+    def routes(self):
+        r = super().routes()
+        r[("GET", "/v1/apps/app1/inAppPurchasesV2")] = {"data": self.iaps}
+        for i in self.iaps:
+            r[("GET", f"/v2/inAppPurchases/{i['id']}/appStoreReviewScreenshot")] = {
+                "data": self.iap_shot.get(i["id"])}
+            r[("GET", f"/v2/inAppPurchases/{i['id']}/versions")] = {"data": self.iap_versions[i["id"]]}
+        r[("GET", "/v1/reviewSubmissions")] = {"data": self.subs}
+        for sub in self.subs:
+            r[("GET", f"/v1/reviewSubmissions/{sub['id']}/items")] = {"data": self.items.get(sub["id"], [])}
+            r[("GET", f"/v1/reviewSubmissions/{sub['id']}")] = {"data": sub}
+        return r
+
+    def write(self, method, path, body):
+        data = (body or {}).get("data")
+        attrs = dict(data.get("attributes") or {}) if isinstance(data, dict) else {}
+        rels = (data.get("relationships") or {}) if isinstance(data, dict) else {}
+        if (method, path) == ("POST", "/v1/inAppPurchaseAppStoreReviewScreenshots"):
+            iid = rels["inAppPurchaseV2"]["data"]["id"]
+            bucket = []
+            status, resp = self._reserve(bucket, attrs, "inAppPurchaseV2")
+            self.iap_shot[iid] = bucket[0]
+            return status, resp
+        hit = re.fullmatch(r"/v1/inAppPurchaseAppStoreReviewScreenshots/([^/]+)", path)
+        if hit and method == "PATCH":
+            return self._commit(hit.group(1), attrs)
+        if hit and method == "DELETE":
+            self.iap_shot = {k: v for k, v in self.iap_shot.items() if v["id"] != hit.group(1)}
+            return 204, None
+        if (method, path) == ("POST", "/v1/reviewSubmissions"):
+            sub = {"id": "rs1", "attributes": {"platform": attrs.get("platform"), "state": "READY_FOR_REVIEW"}}
+            self.subs.append(sub)
+            self.items["rs1"] = []
+            return 201, {"data": sub}
+        if (method, path) == ("POST", "/v1/reviewSubmissionItems"):
+            sid = rels["reviewSubmission"]["data"]["id"]
+            item = {"id": f"it{len(self.items[sid]) + 1}", "attributes": {"state": "READY_FOR_REVIEW"},
+                    "relationships": {k: v for k, v in rels.items() if k != "reviewSubmission"}}
+            self.items[sid].append(item)
+            return 201, {"data": item}
+        hit = re.fullmatch(r"/v1/reviewSubmissions/([^/]+)", path)
+        if hit and method == "PATCH":
+            sub = next(x for x in self.subs if x["id"] == hit.group(1))
+            if attrs.get("submitted"):
+                sub["attributes"]["state"] = "WAITING_FOR_REVIEW"
+            return 200, {"data": sub}
+        return super().write(method, path, body)
+
+
+class WhatsNewTests(ApplyTree):
+    def reload(self):
+        self.m = a.load_manifest(self.root)
+        self.w = World(self.m)
+
+    def test_the_file_for_the_version_is_read_and_a_first_version_has_none(self):
+        self.assertIsNone(self.m.whats_new)
+        add_whats_new(self.root)
+        self.assertEqual(a.load_manifest(self.root).whats_new, WHATS_NEW)
+        add_whats_new(self.root, "9.9.9", "other")  # another version's file is not this version's
+        (self.root / "ios" / "appstore" / "listing" / "en-GB" / "whats_new_1.0.0.txt").unlink()
+        self.assertIsNone(a.load_manifest(self.root).whats_new)
+
+    def test_empty_or_over_long_text_fails_the_manifest(self):
+        add_whats_new(self.root, text="x" * 4000)
+        self.assertEqual(len(a.load_manifest(self.root).whats_new), 4000)
+        add_whats_new(self.root, text="x" * 4001)
+        with self.assertRaises(ValueError):
+            a.load_manifest(self.root)
+        add_whats_new(self.root, text="  ")
+        with self.assertRaises(ValueError):
+            a.load_manifest(self.root)
+
+    def test_no_file_means_no_whats_new_anywhere(self):
+        self.w.loc["attributes"]["description"] = "old"
+        lst, changes = self.apply("7")
+        self.assertNotIn(("appStoreVersionLocalization", "whatsNew"), changes)
+        self.assertNotIn("whatsNew", json.dumps(self.writes(lst)))
+        plan = {(c.resource, c.field) for c in self.w.listing().plan(self.m)}
+        self.assertNotIn(("appStoreVersionLocalization", "whatsNew"), plan)
+
+    def test_plan_reports_created_updated_unchanged(self):
+        add_whats_new(self.root)
+        self.reload()
+        plan = lambda: {(c.resource, c.field): c.action for c in self.w.listing().plan(self.m)}  # noqa: E731
+        self.assertEqual(plan()[("appStoreVersionLocalization", "whatsNew")], "updated")  # loc exists, field unset
+        self.w.loc["attributes"]["whatsNew"] = "old"
+        self.assertEqual(plan()[("appStoreVersionLocalization", "whatsNew")], "updated")
+        self.w.loc["attributes"]["whatsNew"] = WHATS_NEW
+        self.assertEqual(plan()[("appStoreVersionLocalization", "whatsNew")], "unchanged")
+
+    def test_apply_patches_only_whats_new_then_a_second_apply_writes_nothing(self):
+        add_whats_new(self.root)
+        self.reload()
+        lst, changes = self.apply("7")
+        self.assertEqual(changes[("appStoreVersionLocalization", "whatsNew")], "updated")
+        patches = [c for c in self.writes(lst) if c[0] == "PATCH"]
+        self.assertEqual([(c[1], c[3]["data"]["attributes"]) for c in patches],
+                         [("/v1/appStoreVersionLocalizations/l1", {"whatsNew": WHATS_NEW})])
+        self.assertEqual(self.w.loc["attributes"]["whatsNew"], WHATS_NEW)
+        lst, changes = self.apply("7")
+        self.assertNoWrites(lst)
+        self.assertEqual(changes[("appStoreVersionLocalization", "whatsNew")], "unchanged")
+
+    def test_a_new_localization_carries_whats_new(self):
+        add_whats_new(self.root)
+        self.reload()
+        self.w.loc, self.w.set, self.w.shots = None, None, []
+        lst, _ = self.apply("7")
+        post = next(c for c in self.writes(lst) if c[:2] == ("POST", "/v1/appStoreVersionLocalizations"))
+        self.assertEqual(post[3]["data"]["attributes"]["whatsNew"], WHATS_NEW)
+
+    def test_preflight_flags_a_differing_whats_new_without_echoing_it(self):
+        add_whats_new(self.root)
+        self.reload()
+        self.w.loc["attributes"]["whatsNew"] = "old"
+        reasons = self.w.listing().preflight(self.m)
+        self.assertIn("whatsNew differs from the repo", reasons)
+        self.assertNotIn("FAKE-WHATS-NEW", " ".join(reasons))
+
+    def test_the_summary_prints_length_and_hash_only(self):
+        add_whats_new(self.root)
+        text = "\n".join(a._summary(a.load_manifest(self.root)))
+        self.assertIn("whats_new: ", text)
+        self.assertNotIn("FAKE-WHATS-NEW", text)
+
+
+class IapScreenshotTests(Tree):
+    def setUp(self):
+        super().setUp()
+        add_iap_mapping(self.root)
+        self.m = a.load_manifest(self.root)
+        self.w = SubmitWorld(self.m)
+        self.addCleanup(lambda: self.assertEqual(self.w.unexpected, []))
+        self.upload = FakeUpload()
+
+    def run_it(self):
+        lst = self.w.live_listing(self.upload)
+        return lst, {c.field: c.action for c in lst.iap_screenshots(self.m)}
+
+    @staticmethod
+    def writes(lst):
+        return [c for c in lst.asc.http.calls if c[0] != "GET"]
+
+    def test_the_mapping_is_read_in_order_and_confined_to_the_tree(self):
+        self.assertEqual([p for p, _ in self.m.iap_screenshots], list(PRODUCTS))
+        path = self.root / "ios" / "appstore" / "appstore.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        for bad in ({}, [], {"com.fake.x": "../outside.png"}, {"bad id!": "iap/pro.png"}, {"com.fake.x": ""}):
+            data["iapReviewScreenshots"] = bad
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                a.load_manifest(self.root)
+
+    def test_missing_screenshots_are_reserved_uploaded_and_committed_with_the_md5(self):
+        lst, changes = self.run_it()
+        self.assertEqual(changes, {"com.fake.pro": "created", "com.fake.trial": "created", "com.fake.tip": "created"})
+        posts = [c for c in self.writes(lst) if c[:2] == ("POST", "/v1/inAppPurchaseAppStoreReviewScreenshots")]
+        self.assertEqual(len(posts), 3)
+        self.assertEqual(posts[0][3], {"data": {
+            "type": "inAppPurchaseAppStoreReviewScreenshots",
+            "attributes": {"fileName": "pro.png", "fileSize": len(b"png-pro-bytes")},
+            "relationships": {"inAppPurchaseV2": {"data": {"type": "inAppPurchases", "id": "iap1"}}}}})
+        commits = [c for c in self.writes(lst) if c[0] == "PATCH"]
+        self.assertEqual(len(commits), 3)
+        self.assertEqual(commits[0][3]["data"]["attributes"],
+                         {"uploaded": True, "sourceFileChecksum": md5(b"png-pro-bytes")})
+        self.assertEqual(commits[2][3]["data"]["attributes"]["sourceFileChecksum"], md5(b"png-tip-bytes"))
+        self.assertEqual(set(self.w.iap_shot), {"iap1", "iap2", "iap3"})
+        for _, headers, _ in self.upload.calls:
+            self.assertNotIn("authorization", {k.lower() for k in headers})
+        self.assertEqual(b"".join(c[2] for c in self.upload.calls if "/up/n1/" in c[0]), b"png-pro-bytes")
+
+    def test_an_identical_screenshot_is_left_alone_and_a_second_run_writes_nothing(self):
+        self.run_it()
+        lst, changes = self.run_it()
+        self.assertEqual(set(changes.values()), {"unchanged"})
+        self.assertEqual(self.writes(lst), [])
+
+    def test_a_different_checksum_is_deleted_then_recreated(self):
+        self.run_it()
+        (self.root / "iap" / "tip.png").write_bytes(b"new tip bytes")
+        self.m = a.load_manifest(self.root)
+        lst, changes = self.run_it()
+        self.assertEqual(changes, {"com.fake.pro": "unchanged", "com.fake.trial": "unchanged",
+                                   "com.fake.tip": "updated"})
+        kinds = [(c[0], c[1].rsplit("/", 1)[0] if c[0] != "POST" else c[1]) for c in self.writes(lst)]
+        self.assertEqual(kinds, [("DELETE", "/v1/inAppPurchaseAppStoreReviewScreenshots"),
+                                 ("POST", "/v1/inAppPurchaseAppStoreReviewScreenshots"),
+                                 ("PATCH", "/v1/inAppPurchaseAppStoreReviewScreenshots")])
+        self.assertEqual(self.w.iap_shot["iap3"]["attributes"]["sourceFileChecksum"], md5(b"new tip bytes"))
+
+    def test_an_unknown_product_or_missing_file_is_refused_before_any_write(self):
+        self.w.iaps = [i for i in self.w.iaps if i["attributes"]["productId"] != "com.fake.tip"]
+        lst = self.w.live_listing(self.upload)
+        with self.assertRaises(t.AscError) as ctx:
+            lst.iap_screenshots(self.m)
+        self.assertIn("com.fake.tip", str(ctx.exception))
+        self.assertEqual(self.writes(lst), [])
+        (self.root / "iap" / "pro.png").unlink()
+        lst = self.w.live_listing(self.upload)
+        with self.assertRaises(t.AscError):
+            lst.iap_screenshots(self.m)
+        self.assertEqual(self.writes(lst), [])
+
+    def test_no_mapping_is_an_error(self):
+        m = a.load_manifest(self.root)
+        m = a.dataclasses.replace(m, iap_screenshots=())
+        with self.assertRaises(t.AscError):
+            self.w.live_listing(self.upload).iap_screenshots(m)
+
+    def test_a_failed_delivery_surfaces_codes_only(self):
+        self.w.fail_delivery.add("tip.png")
+        with self.assertRaises(t.AscError) as ctx:
+            self.run_it()
+        self.assertIn("FAILED", str(ctx.exception))
+        self.assertNotIn("SECRETISH", str(ctx.exception))
+
+    def test_apply_cannot_write_these_resources_and_this_mode_cannot_write_listing_ones(self):
+        lst = self.w.live_listing(self.upload)
+        body = {"data": {"type": "inAppPurchaseAppStoreReviewScreenshots",
+                         "attributes": {"fileName": "x.png", "fileSize": 1}}}
+        with self.assertRaises(t.AscError):
+            lst._write("POST", "/v1/inAppPurchaseAppStoreReviewScreenshots", body)  # listing group
+        with self.assertRaises(t.AscError):
+            lst._write("PATCH", "/v1/appStoreVersions/v1", {"data": {"type": "appStoreVersions", "id": "v1"}},
+                       group="iap")
+        self.assertEqual(lst.asc.http.calls, [])
+
+
+class SubmitTests(Tree):
+    def setUp(self):
+        super().setUp()
+        add_iap_mapping(self.root)
+        self.m = a.load_manifest(self.root)
+        self.w = SubmitWorld(self.m)
+        self.addCleanup(lambda: self.assertEqual(self.w.unexpected, []))
+        self.lines = []
+
+    def lst(self):
+        return self.w.live_listing()
+
+    def go(self, lst=None, **kw):
+        lst = lst or self.lst()
+        kw.setdefault("confirm", "SUBMIT")
+        state = lst.submit(self.m, say=self.lines.append, **kw)
+        return lst, state
+
+    @staticmethod
+    def writes(lst):
+        return [c for c in lst.asc.http.calls if c[0] != "GET"]
+
+    def assertRefused(self, fragment, **kw):
+        lst = self.lst()
+        with self.assertRaises(t.AscError) as ctx:
+            self.go(lst, **kw)
+        self.assertIn(fragment, str(ctx.exception))
+        self.assertEqual(self.writes(lst), [])
+
+    def test_without_the_confirmation_nothing_is_even_read(self):
+        for confirm in (None, "", "submit", "YES"):
+            lst = self.lst()
+            with self.assertRaises(t.AscError):
+                lst.submit(self.m, confirm=confirm, say=self.lines.append)
+            self.assertEqual(lst.asc.http.calls, [], confirm)
+
+    def test_happy_path_creates_the_submission_adds_the_version_and_unapproved_purchases_then_submits(self):
+        lst, state = self.go(build="7")
+        self.assertEqual(state, "WAITING_FOR_REVIEW")
+        w = self.writes(lst)
+        self.assertEqual([(c[0], c[1]) for c in w], [
+            ("POST", "/v1/reviewSubmissions"), ("POST", "/v1/reviewSubmissionItems"),
+            ("POST", "/v1/reviewSubmissionItems"), ("POST", "/v1/reviewSubmissionItems"),
+            ("PATCH", "/v1/reviewSubmissions/rs1")])
+        self.assertEqual(w[0][3], {"data": {"type": "reviewSubmissions", "attributes": {"platform": "IOS"},
+                                            "relationships": {"app": {"data": {"type": "apps", "id": "app1"}}}}})
+        self.assertEqual(w[1][3], {"data": {"type": "reviewSubmissionItems", "relationships": {
+            "reviewSubmission": {"data": {"type": "reviewSubmissions", "id": "rs1"}},
+            "appStoreVersion": {"data": {"type": "appStoreVersions", "id": "v1"}}}}})
+        self.assertEqual([c[3]["data"]["relationships"]["inAppPurchaseVersion"]["data"] for c in w[2:4]],
+                         [{"type": "inAppPurchaseVersions", "id": "iv-iap1"},
+                          {"type": "inAppPurchaseVersions", "id": "iv-iap2"}])  # the APPROVED tip is left out
+        self.assertEqual(w[4][3], {"data": {"type": "reviewSubmissions", "id": "rs1",
+                                            "attributes": {"submitted": True}}})
+        get = next(c for c in lst.asc.http.calls if c[:2] == ("GET", "/v1/reviewSubmissions"))
+        self.assertEqual(get[2], {"filter[app]": "app1", "filter[platform]": "IOS", "limit": "200",
+                                  "filter[state]": "READY_FOR_REVIEW,WAITING_FOR_REVIEW,IN_REVIEW,"
+                                                   "UNRESOLVED_ISSUES,CANCELING,COMPLETING"})
+        text = "\n".join(self.lines)
+        self.assertIn("review submission rs1: created", text)
+        self.assertIn("item inAppPurchase com.fake.pro: added", text)
+        self.assertIn("com.fake.tip: APPROVED, not added", text)
+        self.assertIn("submitted, state WAITING_FOR_REVIEW", text)
+        self.assertNotIn("Bearer", text)
+
+    def test_an_open_submission_is_reused_and_items_already_on_it_are_not_added_again(self):
+        self.w.subs = [{"id": "rsOpen", "attributes": {"platform": "IOS", "state": "READY_FOR_REVIEW"}}]
+        self.w.items["rsOpen"] = [
+            {"id": "i1", "attributes": {"state": "READY_FOR_REVIEW"},
+             "relationships": {"appStoreVersion": {"data": {"type": "appStoreVersions", "id": "v1"}}}},
+            {"id": "i2", "attributes": {"state": "READY_FOR_REVIEW"},
+             "relationships": {"inAppPurchaseVersion": {"data": {"type": "inAppPurchaseVersions", "id": "iv-iap1"}}}},
+            {"id": "i3", "attributes": {"state": "REMOVED"},
+             "relationships": {"inAppPurchaseVersion": {"data": {"type": "inAppPurchaseVersions", "id": "iv-iap2"}}}}]
+        lst, state = self.go()
+        w = self.writes(lst)
+        self.assertEqual([(c[0], c[1]) for c in w], [("POST", "/v1/reviewSubmissionItems"),
+                                                     ("PATCH", "/v1/reviewSubmissions/rsOpen")])
+        self.assertEqual(w[0][3]["data"]["relationships"]["inAppPurchaseVersion"]["data"]["id"], "iv-iap2")
+        self.assertEqual(w[0][3]["data"]["relationships"]["reviewSubmission"]["data"]["id"], "rsOpen")
+        items_get = next(c for c in lst.asc.http.calls if c[1] == "/v1/reviewSubmissions/rsOpen/items")
+        self.assertEqual(items_get[2]["include"], "appStoreVersion,inAppPurchaseVersion")
+        self.assertIn("reusing the open one", "\n".join(self.lines))
+        self.assertIn("item appStoreVersion 1.0.0: already on the submission", "\n".join(self.lines))
+        self.assertEqual(state, "WAITING_FOR_REVIEW")
+
+    def test_a_submission_already_in_flight_is_refused_without_writes(self):
+        for state in a.SUBMISSION_IN_FLIGHT:
+            self.w.subs = [{"id": "rsX", "attributes": {"platform": "IOS", "state": state}}]
+            self.assertRefused(state)
+
+    def test_version_build_and_attachment_must_be_in_place(self):
+        self.w.version["attributes"]["appStoreState"] = "WAITING_FOR_REVIEW"
+        self.assertRefused("not editable")
+        self.w.version["attributes"]["appStoreState"] = "PREPARE_FOR_SUBMISSION"
+        self.w.build = None
+        self.assertRefused("no build is attached")
+        self.w.build = {"id": "b1", "attributes": {"version": "7", "processingState": "VALID", "expired": False}}
+        self.assertRefused("not the requested build", build="8")
+        self.w.attachments = []
+        self.assertRefused("review attachment pack.pdf is missing")
+        self.w.attachments = [{"id": "at0", "attributes": {
+            "fileName": "pack.pdf", "sourceFileChecksum": "x", "assetDeliveryState": {"state": "AWAITING_UPLOAD"}}}]
+        self.assertRefused("not COMPLETE")
+        self.w.version = None
+        self.assertRefused("no App Store version")
+
+    def test_a_purchase_missing_metadata_or_a_version_blocks_the_whole_submission(self):
+        self.w.iaps[0]["attributes"]["state"] = "MISSING_METADATA"
+        self.assertRefused("com.fake.pro is MISSING_METADATA")
+        self.w.iaps[0]["attributes"]["state"] = "READY_TO_SUBMIT"
+        self.w.iap_versions["iap1"] = []
+        self.assertRefused("has no editable version")
+
+    def test_skip_iap_submits_the_version_alone_and_never_reads_the_purchases(self):
+        self.w.iaps[0]["attributes"]["state"] = "MISSING_METADATA"
+        lst, _ = self.go(skip_iap=True)
+        self.assertEqual([c[1] for c in self.writes(lst)], ["/v1/reviewSubmissions", "/v1/reviewSubmissionItems",
+                                                            "/v1/reviewSubmissions/rs1"])
+        self.assertFalse(any("inAppPurchasesV2" in c[1] for c in lst.asc.http.calls))
+
+    def test_apple_errors_are_printed_with_their_detail_and_nothing_is_submitted(self):
+        lst = self.lst()
+        lst.asc.http.errors[("POST", "/v1/reviewSubmissionItems")] = (409, {"errors": [{
+            "code": "ENTITY_ERROR.RELATIONSHIP.INVALID", "title": "Invalid",
+            "detail": "The app version is missing required metadata"}]})
+        with self.assertRaises(t.AscError) as ctx:
+            self.go(lst)
+        message = str(ctx.exception)
+        self.assertIn("HTTP 409", message)
+        self.assertIn("ENTITY_ERROR.RELATIONSHIP.INVALID", message)
+        self.assertIn("The app version is missing required metadata", message)
+        self.assertFalse(any(c[0] == "PATCH" for c in lst.asc.http.calls))
+        self.assertEqual(self.w.subs[0]["attributes"]["state"], "READY_FOR_REVIEW")
+
+    def test_the_final_state_is_read_back_when_the_patch_response_has_none(self):
+        lst = self.lst()
+        sub_before = {"id": "rs1", "attributes": {"platform": "IOS"}}
+        lst.asc.http.errors[("PATCH", "/v1/reviewSubmissions/rs1")] = (200, {"data": sub_before})
+        _, state = self.go(lst)
+        self.assertEqual(state, "READY_FOR_REVIEW")  # the fake did not move it; the read-back is what is printed
+        self.assertIn("state READY_FOR_REVIEW", "\n".join(self.lines))
+
+    def test_the_submit_group_allows_only_review_submission_writes(self):
+        lst = self.lst()
+        refused = [("PATCH", "/v1/apps/app1", {"data": {"type": "apps", "id": "app1"}}),
+                   ("PATCH", "/v1/appStoreVersions/v1", {"data": {"type": "appStoreVersions", "id": "v1"}}),
+                   ("DELETE", "/v1/reviewSubmissions/rs1", None),
+                   ("PATCH", "/v1/reviewSubmissions/rs1", {"data": {"type": "reviewSubmissions", "id": "rs1",
+                                                                     "attributes": {"canceled": True}}}),
+                   ("POST", "/v1/reviewSubmissionItems", {"data": {"type": "reviewSubmissionItems", "relationships": {
+                       "appEvent": {"data": {"type": "appEvents", "id": "e"}}}}})]
+        for method, path, body in refused:
+            with self.subTest(method=method, path=path), self.assertRaises(t.AscError):
+                lst._write(method, path, body, group="submit")
+        self.assertEqual(lst.asc.http.calls, [])
+
+
+class NewModeMainTests(Tree):
+    def setUp(self):
+        super().setUp()
+        add_iap_mapping(self.root)
+        self.m = a.load_manifest(self.root)
+        self.w = SubmitWorld(self.m)
+
+    def run_main(self, argv, listing):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(a, "build_listing", return_value=listing), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = a.main(argv)
+        return code, out.getvalue() + err.getvalue()
+
+    def test_submit_needs_the_confirm_flag(self):
+        for extra in ([], ["--confirm", "nope"], ["--confirm", ""]):
+            lst = self.w.live_listing()
+            code, out = self.run_main(["submit", "--src", str(self.root)] + extra, lst)
+            self.assertEqual(code, 2, extra)
+            self.assertEqual(lst.asc.http.calls, [])
+            self.assertIn("--confirm SUBMIT", out)
+
+    def test_submit_runs_and_prints_each_step_and_the_final_state(self):
+        code, out = self.run_main(["submit", "--src", str(self.root), "--confirm", "SUBMIT", "--build", "7"],
+                                  self.w.live_listing())
+        self.assertEqual(code, 0, out)
+        for fragment in ("checks passed", "review submission rs1: created", "item appStoreVersion 1.0.0: added",
+                         "submitted, state WAITING_FOR_REVIEW"):
+            self.assertIn(fragment, out)
+        for secret in (NOTES, DESCRIPTION, PHONE):
+            self.assertNotIn(secret, out)
+
+    def test_submit_failure_exits_one_with_the_apple_error(self):
+        self.w.version["attributes"]["appStoreState"] = "IN_REVIEW"
+        code, out = self.run_main(["submit", "--src", str(self.root), "--confirm", "SUBMIT"], self.w.live_listing())
+        self.assertEqual(code, 1)
+        self.assertIn("not ready to submit", out)
+
+    def test_iap_screenshots_mode_prints_actions(self):
+        code, out = self.run_main(["iap-screenshots", "--src", str(self.root)], self.w.live_listing())
+        self.assertEqual(code, 0, out)
+        self.assertIn("inAppPurchaseReviewScreenshot.com.fake.pro: created", out)
+        code, out = self.run_main(["iap-screenshots", "--src", str(self.root)], self.w.live_listing())
+        self.assertIn("com.fake.pro: unchanged", out)
+        self.assertNotIn("created", out)
+
+
 if __name__ == "__main__":
     unittest.main()
