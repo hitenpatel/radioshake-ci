@@ -328,6 +328,30 @@ jobs:
             | awk '{print $1}' > app-debug-androidTest.apk.sha256
           echo "test_checksum=$(cat app-debug-androidTest.apk.sha256)" >> "$GITHUB_OUTPUT"
 
+      # RAD-249: release-type build for the PostHog consent check on the Pixel (debug builds never send).
+      # It installs as com.radioshake.posthogcheck and is signed with the debug key by the app's Gradle
+      # (no upload key here, this repo is public). Best effort: a failure here only warns.
+      - name: Build PostHog consent-check APK (best effort)
+        id: ph-build
+        if: env.NIGHTLY == 'true' || inputs.upload_apks
+        continue-on-error: true
+        working-directory: src
+        env:
+          COMMIT_SHA: ${{ steps.clone.outputs.commit_sha }}
+        run: |
+          set -u
+          BASE=$(sed -n 's/.*findProperty("rsVersionName") as String?) ?: "\([0-9.]*\)".*/\1/p' app/build.gradle.kts | head -1)
+          if [ -z "$BASE" ]; then echo "::warning::PostHog check APK skipped: base version not found in app/build.gradle.kts"; exit 0; fi
+          MARK="${BASE}-ci$(printf '%s' "$COMMIT_SHA" | cut -c1-7 | tr 'A-F' 'a-f')"
+          if ./gradlew :app:assembleRelease -PrsVersionName="$MARK" -PrsAppIdSuffix=.posthogcheck \
+               && cp app/build/outputs/apk/release/app-release.apk app-posthogcheck.apk \
+               && sha256sum app-posthogcheck.apk | awk '{print $1}' > app-posthogcheck.apk.sha256; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::PostHog check APK built: $MARK"
+          else
+            echo "::warning::PostHog consent-check APK build failed; the device nightly will skip its PostHog check"
+          fi
+
       # Run the tier(s):
       #   - scheduled / repository_dispatch (both radioshake-main-check and
       #     radioshake-nightly, TASK-126) → TIER=nightly (full emulator set)
@@ -456,6 +480,33 @@ jobs:
             echo "$BODY"
             exit 1
           fi
+
+      # RAD-249: publish the consent-check APK next to app-debug.apk. Best effort, never fails the job.
+      - name: Upload PostHog consent-check APK (best effort)
+        if: (env.NIGHTLY == 'true' || inputs.upload_apks) && steps.ph-build.outputs.ok == 'true'
+        continue-on-error: true
+        env:
+          HOST: ${{ secrets.FORGEJO_HOST }}
+          PKG_TOKEN: ${{ secrets.FORGEJO_PKG_TOKEN }}
+          COMMIT_SHA: ${{ steps.clone.outputs.commit_sha }}
+        run: |
+          set -u
+          echo "::add-mask::$PKG_TOKEN"
+          PKG_BASE="https://${HOST}/api/packages/hiten/generic/radioshake-nightly"
+          upload_file() {
+            local src="$1" url="$2" label="$3"
+            HTTP=$(curl -sw '%{http_code}' -o /tmp/ph-resp.txt -X PUT "$url" \
+              -H "Authorization: token $PKG_TOKEN" -H "Content-Type: application/octet-stream" --data-binary "@$src")
+            case "$HTTP" in
+              200|201) echo "::notice::${label}: uploaded (HTTP $HTTP)" ;;
+              409) echo "::notice::${label}: already exists (HTTP 409), keeping the earlier upload" ;;
+              *) echo "::warning::${label}: upload failed (HTTP $HTTP)"; return 1 ;;
+            esac
+          }
+          upload_file src/app-posthogcheck.apk        "${PKG_BASE}/${COMMIT_SHA}/app-posthogcheck.apk"        "PostHogCheckAPK" \
+            && upload_file src/app-posthogcheck.apk.sha256 "${PKG_BASE}/${COMMIT_SHA}/app-posthogcheck.apk.sha256" "PostHogCheckSHA256" \
+            || echo "::warning::PostHog consent-check APK not published; the device nightly will skip its PostHog check"
+          exit 0
 
       - name: Upload results artifact
         if: always()
