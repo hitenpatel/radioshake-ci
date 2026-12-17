@@ -335,6 +335,7 @@ jobs:
         id: ph-build
         if: env.NIGHTLY == 'true' || inputs.upload_apks
         continue-on-error: true
+        timeout-minutes: 25
         working-directory: src
         env:
           COMMIT_SHA: ${{ steps.clone.outputs.commit_sha }}
@@ -346,6 +347,8 @@ jobs:
           if ./gradlew :app:assembleRelease -PrsVersionName="$MARK" -PrsAppIdSuffix=.posthogcheck \
                && cp app/build/outputs/apk/release/app-release.apk app-posthogcheck.apk \
                && sha256sum app-posthogcheck.apk | awk '{print $1}' > app-posthogcheck.apk.sha256; then
+            QEMU_CHECK=$("$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging app-posthogcheck.apk 2>/dev/null | head -1)
+            case "$QEMU_CHECK" in *"name='com.radioshake.posthogcheck'"*) ;; *) echo "::warning::PostHog check APK has an unexpected package id; not publishing"; exit 0 ;; esac
             echo "ok=true" >> "$GITHUB_OUTPUT"
             echo "::notice::PostHog check APK built: $MARK"
           else
@@ -485,6 +488,7 @@ jobs:
       - name: Upload PostHog consent-check APK (best effort)
         if: (env.NIGHTLY == 'true' || inputs.upload_apks) && steps.ph-build.outputs.ok == 'true'
         continue-on-error: true
+        timeout-minutes: 10
         env:
           HOST: ${{ secrets.FORGEJO_HOST }}
           PKG_TOKEN: ${{ secrets.FORGEJO_PKG_TOKEN }}
@@ -503,7 +507,15 @@ jobs:
               *) echo "::warning::${label}: upload failed (HTTP $HTTP)"; return 1 ;;
             esac
           }
-          upload_file src/app-posthogcheck.apk        "${PKG_BASE}/${COMMIT_SHA}/app-posthogcheck.apk"        "PostHogCheckAPK" \
+          # If an earlier attempt already stored an APK (409), the checksum must describe THAT file, not this rebuild.
+          APK_URL="${PKG_BASE}/${COMMIT_SHA}/app-posthogcheck.apk"
+          if [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -I -H "Authorization: token $PKG_TOKEN" "$APK_URL")" = 200 ]; then
+            curl -sf --max-time 120 -H "Authorization: token $PKG_TOKEN" "$APK_URL" -o /tmp/ph-existing.apk \
+              && sha256sum /tmp/ph-existing.apk | awk '{print $1}' > src/app-posthogcheck.apk.sha256 \
+              && echo "::notice::PostHogCheckAPK: already published, checksum taken from the stored file" \
+              || { echo "::warning::could not verify the stored PostHog check APK; leaving it as is"; exit 0; }
+          fi
+          upload_file src/app-posthogcheck.apk        "$APK_URL"        "PostHogCheckAPK" \
             && upload_file src/app-posthogcheck.apk.sha256 "${PKG_BASE}/${COMMIT_SHA}/app-posthogcheck.apk.sha256" "PostHogCheckSHA256" \
             || echo "::warning::PostHog consent-check APK not published; the device nightly will skip its PostHog check"
           exit 0
