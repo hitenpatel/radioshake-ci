@@ -49,6 +49,14 @@ def _strip_comments(raw_line, in_block):
             i = end + 2
             in_block = False
             continue
+        if raw_line[i] == '"':
+            # A string literal: copy it through (escapes included) so "//" or "/*" inside it is not a comment.
+            j = i + 1
+            while j < len(raw_line) and raw_line[j] != '"':
+                j += 2 if raw_line[j] == "\\" else 1
+            out.append(raw_line[i:j + 1])
+            i = j + 1
+            continue
         if raw_line.startswith("//", i):
             break
         if raw_line.startswith("/*", i):
@@ -111,11 +119,11 @@ SCREEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
 def inventory_declares_ipad(inventory_path):
     """True when the source inventory carries an 'ipadAudit' key (an iPad-aware ref). Only a missing inventory or a
     readable one without the key counts as pre-iPad; an unreadable or malformed inventory raises ValueError."""
-    if not os.path.exists(inventory_path):
-        return False
     try:
         with open(inventory_path, encoding="utf-8") as fh:
             data = json.load(fh)
+    except FileNotFoundError:
+        return False
     except (OSError, ValueError) as exc:
         raise ValueError(f"could not read {inventory_path}: {exc}") from exc
     if not isinstance(data, dict):

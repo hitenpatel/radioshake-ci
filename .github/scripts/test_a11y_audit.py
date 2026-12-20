@@ -390,3 +390,25 @@ class VerifyLogsCliTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StripCommentsTests(unittest.TestCase):
+    def test_comment_markers_inside_strings_are_kept(self):
+        from a11y_audit import _strip_comments
+        code, block = _strip_comments('let mime = "audio/*" // trailing\n', False)
+        self.assertEqual((code.strip(), block), ('let mime = "audio/*"', False))
+        code, block = _strip_comments('let url = "https://x" /* open\n', False)
+        self.assertEqual((code.strip(), block), ('let url = "https://x"', True))
+
+    def test_escaped_quote_does_not_end_the_string(self):
+        from a11y_audit import _strip_comments
+        code, _ = _strip_comments('let s = "a\\"/*b" // c\n', False)
+        self.assertEqual(code.strip(), 'let s = "a\\"/*b"')
+
+    def test_missing_inventory_is_pre_ipad_and_a_directory_is_an_error(self):
+        import tempfile
+        from a11y_audit import inventory_declares_ipad
+        with tempfile.TemporaryDirectory() as d:
+            self.assertFalse(inventory_declares_ipad(d + "/none.json"))
+            with self.assertRaises(ValueError):
+                inventory_declares_ipad(d)
