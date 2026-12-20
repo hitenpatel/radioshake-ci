@@ -37,10 +37,45 @@ def method_name(matrix, pass_name):
     raise ValueError(f"unexpected matrix: {matrix!r}")
 
 
+def _strip_comments(raw_line, in_block):
+    """Remove // and /* */ comments from one line; returns (code, still_in_block)."""
+    out = []
+    i = 0
+    while i < len(raw_line):
+        if in_block:
+            end = raw_line.find("*/", i)
+            if end < 0:
+                return "".join(out), True
+            i = end + 2
+            in_block = False
+            continue
+        if raw_line.startswith("//", i):
+            break
+        if raw_line.startswith("/*", i):
+            in_block = True
+            i += 2
+            continue
+        out.append(raw_line[i])
+        i += 1
+    return "".join(out), in_block
+
+
 def discover_classes(a11y_dir, method):
     """Return (sorted list of A11yAudit*UITests classes declaring `func <method>(`, has_any_ipad_method)."""
+    matched, has_any_ipad, _ = discover(a11y_dir, method)
+    return matched, has_any_ipad
+
+
+def all_audit_classes(a11y_dir):
+    """Every A11yAudit*UITests class declared in the audit files, whatever methods it has."""
+    return discover(a11y_dir, "testNoSuchMethodXYZ")[2]
+
+
+def discover(a11y_dir, method):
+    """Return (classes declaring `func <method>(`, has_any_ipad_method, all audit classes)."""
     method_re = re.compile(r"\bfunc\s+" + re.escape(method) + r"\(")
     matched = set()
+    every = set()
     has_any_ipad = False
     pattern = os.path.join(a11y_dir, "A11yAudit*UITests.swift")
     for path in sorted(glob.glob(pattern)):
@@ -48,11 +83,13 @@ def discover_classes(a11y_dir, method):
             continue
         with open(path, encoding="utf-8", errors="replace") as fh:
             current_class = None
+            in_block = False
             for raw_line in fh:
-                code = raw_line.split("//", 1)[0]
+                code, in_block = _strip_comments(raw_line, in_block)
                 m_cls = CLASS_RE.match(code)
                 if m_cls:
                     current_class = m_cls.group(1)
+                    every.add(current_class)
                 else:
                     m_ext = EXT_RE.match(code)
                     if m_ext:
@@ -64,7 +101,21 @@ def discover_classes(a11y_dir, method):
                         has_any_ipad = True
                     if method_re.search(code):
                         matched.add(current_class)
-    return sorted(matched), has_any_ipad
+    return sorted(matched), has_any_ipad, sorted(every)
+
+
+CLASS_KEY_RE = re.compile(r"^A11yAudit[A-Za-z0-9_]*UITests$")
+SCREEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
+
+
+def inventory_declares_ipad(inventory_path):
+    """True when the source inventory carries an 'ipadAudit' key (an iPad-aware ref)."""
+    try:
+        with open(inventory_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and "ipadAudit" in data
 
 
 def load_ipad_audit(inventory_path):
@@ -81,9 +132,9 @@ def load_ipad_audit(inventory_path):
         raise ValueError(f"{inventory_path} must contain a non-empty 'ipadAudit' object")
     parsed = {}
     for cls, screens in ipad_audit.items():
-        if not isinstance(cls, str) or not cls.strip():
-            raise ValueError("ipadAudit keys must be non-empty class names")
-        if not isinstance(screens, list) or not screens or not all(isinstance(s, str) and s.strip() for s in screens):
+        if not isinstance(cls, str) or not CLASS_KEY_RE.fullmatch(cls):
+            raise ValueError("ipadAudit keys must be A11yAudit*UITests class names")
+        if not isinstance(screens, list) or not screens or not all(isinstance(s, str) and SCREEN_RE.fullmatch(s) for s in screens):
             raise ValueError(f"ipadAudit[{cls!r}] must be a non-empty list of screen names")
         parsed[cls] = list(screens)
     return parsed
@@ -104,6 +155,9 @@ def cmd_check_classes(args):
     matched, has_any_ipad = discover_classes(args.a11y_dir, method)
     if args.matrix == "ipad":
         if not has_any_ipad:
+            if inventory_declares_ipad(args.inventory):
+                print(f"::error::{args.inventory} declares ipadAudit but no testIpad audit method was found")
+                return 1
             write_github_output(args.github_output, {"present": "false"})
             print("::notice::no testIpad audit methods in this source ref; skipping iPad audit build")
             return 0
@@ -137,13 +191,16 @@ def cmd_check_classes(args):
         print(f"{len(matched)} iPad audit class(es) matched ipadAudit ({len(screens)} screen(s)) for {method}")
         return 0
 
-    if matched:
+    # Gate and full select every audit class (the run then proves each one declared and ran the method), as before
+    # the iPad matrix: discovery by method would let a class that lost its method drop out silently.
+    every = all_audit_classes(args.a11y_dir)
+    if every:
         write_github_output(args.github_output, {"present": "true"})
-        print(f"{len(matched)} audit class(es) in this source ref")
+        print(f"{len(every)} audit class(es) in this source ref")
         return 0
     if os.path.isfile(args.inventory):
         print(
-            f"::error::{args.inventory} exists but no A11yAudit*UITests class declaring func {method}( was found"
+            f"::error::{args.inventory} exists but no A11yAudit*UITests class was found"
         )
         return 1
     write_github_output(args.github_output, {"present": "false"})
@@ -157,7 +214,10 @@ def cmd_select_tests(args):
     except ValueError as exc:
         print(f"::error::{exc}")
         return 1
-    matched, _ = discover_classes(args.a11y_dir, method)
+    if args.matrix == "ipad":
+        matched, _ = discover_classes(args.a11y_dir, method)
+    else:
+        matched = all_audit_classes(args.a11y_dir)
     if not matched:
         print(
             f"::error::no A11yAudit*UITests class declaring func {method}( found, though the classes step reported some"

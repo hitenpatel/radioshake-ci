@@ -510,9 +510,23 @@ class A11yAuditWorkflowTests(unittest.TestCase):
         files = {
             "A11yAuditCommentedUITests.swift": "// final class A11yAuditCommentedUITests { func testGateDefaultLight() {} }",
             "A11yAuditOtherUITests.swift": "final class Helper { func testGateDefaultLight() {} }",
-            "A11yAuditNoMethodUITests.swift": "final class A11yAuditNoMethodUITests: XCTestCase {}",
+            "A11yAuditBlockUITests.swift": "/* final class A11yAuditBlockUITests {\n func testGateDefaultLight() {} */",
         }
         self.assertEqual(self._discovery(files, inventory=False)[:2], (0, "present=false\n"))
+
+    def test_gate_discovery_keeps_a_class_that_lost_its_method(self):
+        # Review 2026-12-20: a class without the pass method still counts, so the run selects it and the
+        # ran-check fails instead of the class dropping out silently.
+        files = {"A11yAuditNoMethodUITests.swift": "final class A11yAuditNoMethodUITests: XCTestCase {}"}
+        self.assertEqual(self._discovery(files, inventory=True)[:2], (0, "present=true\n"))
+
+    def test_ipad_discovery_fails_when_the_inventory_declares_ipad_but_no_method_exists(self):
+        files = {"A11yAuditPlainUITests.swift": self.SWIFT_VARIANTS["A11yAuditPlainUITests"]}
+        inventory = {"ipadAudit": {"A11yAuditPlainUITests": ["home"]}}
+        code, out, stdout = self._discovery(files, inventory=inventory, matrix="ipad", pass_name="ipadDefaultLight")
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("present=", out)
+        self.assertIn("declares ipadAudit", stdout)
 
     def test_no_classes_without_an_inventory_still_skips(self):
         self.assertEqual(self._discovery({}, inventory=False)[:2], (0, "present=false\n"))
@@ -574,7 +588,7 @@ class A11yAuditWorkflowTests(unittest.TestCase):
                 os.makedirs(d)
                 with open(os.path.join(d, f"{cls}.swift"), "w") as fh:
                     fh.write(line + "\n")
-                # Add a class without the target method to verify it is not selected.
+                # A class without the target method is still selected for gate (the ran-check then fails it).
                 with open(os.path.join(d, "A11yAuditOtherUITests.swift"), "w") as fh:
                     fh.write("final class A11yAuditOtherUITests: XCTestCase { func testIpadDefaultLight() {} }\n")
                 out_args = os.path.join(tmp, "only-args.txt")
@@ -596,8 +610,9 @@ class A11yAuditWorkflowTests(unittest.TestCase):
                     },
                 )
                 self.assertEqual(
-                    r.stdout.strip(),
-                    f"-only-testing:RadioShakeUITests/{cls}/testGateDefaultLight",
+                    sorted(r.stdout.split()),
+                    sorted([f"-only-testing:RadioShakeUITests/{cls}/testGateDefaultLight",
+                            "-only-testing:RadioShakeUITests/A11yAuditOtherUITests/testGateDefaultLight"]),
                     (cls, r.stderr),
                 )
         with tempfile.TemporaryDirectory() as tmp:
