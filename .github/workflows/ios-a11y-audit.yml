@@ -1,9 +1,9 @@
-# iOS per-screen accessibility audits: nightly (gate passes), weekly (full passes) and manual.
+# iOS per-screen accessibility audits: nightly (gate passes), weekly (full passes) and manual (gate, full, ipad).
 #
 # The audit classes (A11yAudit*UITests) no longer run in ios-shared-validate. They run here on a
 # schedule against Forgejo main, or on demand against any Forgejo branch. Posts a commit status on
-# the audited SHA: ios-a11y-nightly, ios-a11y-weekly or ios-a11y (manual). Advisory: nothing in the
-# TestFlight gate reads these contexts.
+# the audited SHA: ios-a11y-nightly, ios-a11y-weekly, ios-a11y (manual gate/full) or ios-a11y-ipad.
+# Advisory: nothing in the TestFlight gate reads these contexts.
 #
 # GitHub schedules carry no inputs, so scheduled runs always audit `main` explicitly.
 
@@ -22,9 +22,9 @@ on:
         description: 'Expected HEAD SHA (leave empty to audit the branch tip)'
         default: ''
       matrix:
-        description: 'gate = default light + AX5 dark bold; full = the five remaining passes on iPhone SE'
+        description: 'gate = default light + AX5 dark bold; full = five passes on iPhone SE; ipad = four passes on iPad Pro 13-inch (M5)'
         type: choice
-        options: [gate, full]
+        options: [gate, full, ipad]
         default: gate
 
 permissions:
@@ -78,10 +78,15 @@ jobs:
               *) echo "::error::unknown schedule '$SCHEDULE'; update this case together with the on.schedule crons"; exit 1 ;;
             esac
           else
-            MATRIX="$MATRIX_IN"; CONTEXT=ios-a11y
+            MATRIX="$MATRIX_IN"
+            if [ "$MATRIX" = "ipad" ]; then
+              CONTEXT=ios-a11y-ipad
+            else
+              CONTEXT=ios-a11y
+            fi
           fi
-          if ! printf '%s' "$MATRIX" | grep -Eq '^(gate|full)$'; then
-            echo "::error::matrix must match ^(gate|full)$"
+          if ! printf '%s' "$MATRIX" | grep -Eq '^(gate|full|ipad)$'; then
+            echo "::error::matrix must match ^(gate|full|ipad)$"
             exit 1
           fi
           if ! printf '%s' "$REF" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$' \
@@ -96,6 +101,9 @@ jobs:
           if [ "$MATRIX" = "full" ]; then
             PASSES='["defaultDark","ax5Light","contrastLight","contrastDark","xSmallLight"]'
             DEVICE='iPhone SE (3rd generation)'
+          elif [ "$MATRIX" = "ipad" ]; then
+            PASSES='["ipadDefaultLight","ipadAx5DarkBold","ipadLandscapeDefaultLight","ipadLandscapeAx5DarkBold"]'
+            DEVICE='iPad Pro 13-inch (M5)'
           else
             PASSES='["defaultLight","ax5DarkBold"]'
             DEVICE='iPhone 17'
@@ -129,6 +137,9 @@ jobs:
     needs: resolve
     runs-on: macos-26
     timeout-minutes: 240
+    outputs:
+      present: ${{ steps.classes.outputs.present }}
+      ipad_screens: ${{ steps.classes.outputs.ipad_screens }}
     strategy:
       max-parallel: 2
       fail-fast: false
@@ -211,31 +222,6 @@ jobs:
           echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
           echo "Cloned $REF at $HEAD_SHA"
 
-      # A source ref without audit classes (main before A11y-1 merges, old branches) skips the whole build.
-      # Reads files only; no secrets, no branch code runs.
-      - name: Find audit classes in the source
-        id: classes
-        run: |
-          set -euo pipefail
-          # A declaration may carry attributes before `final class` on the same line (`@MainActor final class ...`).
-          CLASS_RE='^[[:space:]]*(@[A-Za-z0-9_]+(\([^)]*\))?[[:space:]]+)*final class +A11yAudit[A-Za-z0-9_]*UITests'
-          N=0
-          for f in src/ios/UITests/RadioShakeUITests/A11y/A11yAudit*UITests.swift; do
-            [ -f "$f" ] || continue
-            N=$((N + $(grep -cE "$CLASS_RE" "$f" || true)))
-          done
-          if [ "$N" -gt 0 ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          elif [ -f src/ios/a11y/inventory.json ]; then
-            # The source has the A11y inventory, so audit classes must exist: finding none means the discovery
-            # pattern or the files broke, and a green skip would hide that.
-            echo "::error::src/ios/a11y/inventory.json exists but no A11yAudit*UITests class was found"
-            exit 1
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-          echo "$N audit class(es) in this source ref"
-
       - name: Check out CI scripts (this repo, scripts only)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4
         with:
@@ -243,6 +229,22 @@ jobs:
           sparse-checkout: .github/scripts
           sparse-checkout-cone-mode: false
           persist-credentials: false
+
+      # A source ref without audit classes (main before A11y-1 merges, old branches, or pre-iPad refs
+      # for matrix=ipad) skips the whole build. Reads files only; no secrets, no branch code runs.
+      - name: Find audit classes in the source
+        id: classes
+        env:
+          MATRIX: ${{ needs.resolve.outputs.matrix }}
+          PASS: ${{ matrix.pass }}
+        run: |
+          set -euo pipefail
+          python3 -I ci/.github/scripts/a11y_audit.py check-classes \
+            --a11y-dir src/ios/UITests/RadioShakeUITests/A11y \
+            --inventory src/ios/a11y/inventory.json \
+            --matrix "$MATRIX" \
+            --pass "$PASS" \
+            --github-output "$GITHUB_OUTPUT"
 
       - name: Set up JDK 21
         if: steps.classes.outputs.present == 'true'
@@ -254,6 +256,8 @@ jobs:
       # ── macOS preflight (TASK-141 AC #3) ────────────────────────────
       - name: macOS preflight
         if: steps.classes.outputs.present == 'true'
+        env:
+          DEVICE: ${{ needs.resolve.outputs.device }}
         run: |
           set -euo pipefail
           ARCH=$(uname -m)
@@ -288,11 +292,25 @@ jobs:
             echo "::error::iOS ${SIM_OS} simulator runtime not installed; update XCODE_APP / SIM_OS in workflow env to the image's versions"
             exit 1
           fi
-          echo "=== iPhone 17 simulator under iOS ${SIM_OS} ==="
-          xcrun simctl list devices available \
-            | awk -v hdr="-- iOS ${SIM_OS} --" '$0 == hdr {f=1; next} /^-- /{f=0} f' \
-            | grep -F "iPhone 17 (" \
-            || { echo "::error::no iPhone 17 simulator under iOS ${SIM_OS}; update XCODE_APP / SIM_OS in workflow env to the image's versions"; exit 1; }
+          echo "=== ${DEVICE} simulator or device type under iOS ${SIM_OS} ==="
+          RUNTIME_ID="com.apple.CoreSimulator.SimRuntime.iOS-${SIM_OS//./-}"
+          export RUNTIME_ID
+          FOUND=$(xcrun simctl list devices available -j | python3 -I -c '
+          import json, os, sys
+          d = json.load(sys.stdin)["devices"]
+          name = os.environ["DEVICE"]
+          print("device" if any(x["name"] == name for x in d.get(os.environ["RUNTIME_ID"], [])) else "")')
+          if [ -z "$FOUND" ]; then
+            FOUND=$(xcrun simctl list devicetypes -j | python3 -I -c '
+          import json, os, sys
+          name = os.environ["DEVICE"]
+          print("devicetype" if any(x["name"] == name for x in json.load(sys.stdin)["devicetypes"]) else "")')
+          fi
+          if [ -z "$FOUND" ]; then
+            echo "::error::no simulator or device type named '${DEVICE}' under iOS ${SIM_OS}; update XCODE_APP / SIM_OS or DEVICE in workflow"
+            exit 1
+          fi
+          echo "OK - ${DEVICE} available as ${FOUND}"
 
       # ── iOS app build + XCTest ──────────────────────────────────────
       - name: Install XcodeGen (pinned)
@@ -373,26 +391,24 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/ios-logs /tmp/a11y-issues
           rm -f /tmp/a11y-only-args.txt
-          printf '%s' "$PASS" | grep -Eq '^[A-Za-z0-9]+$' || { echo "::error::unexpected pass name"; exit 1; }
-          if [ "$MATRIX" = "full" ]; then PREFIX=testFull; else PREFIX=testGate; fi
-          CAP="$(printf '%s' "${PASS:0:1}" | tr '[:lower:]' '[:upper:]')${PASS:1}"
-          METHOD="${PREFIX}${CAP}"
-          CLASS_RE='^[[:space:]]*(@[A-Za-z0-9_]+(\([^)]*\))?[[:space:]]+)*final class +A11yAudit[A-Za-z0-9_]*UITests'
+          python3 -I "$GITHUB_WORKSPACE/ci/.github/scripts/a11y_audit.py" select-tests \
+            --a11y-dir UITests/RadioShakeUITests/A11y \
+            --matrix "$MATRIX" \
+            --pass "$PASS" \
+            --out /tmp/a11y-only-args.txt
           ONLY=()
-          for f in UITests/RadioShakeUITests/A11y/A11yAudit*UITests.swift; do
-            [ -f "$f" ] || continue
-            for c in $(grep -hoE "$CLASS_RE" "$f" | awk '{print $NF}'); do
-              ONLY+=("-only-testing:RadioShakeUITests/$c/$METHOD")
-            done
-          done
+          while IFS= read -r line; do
+            [ -n "$line" ] && ONLY+=("$line")
+          done < /tmp/a11y-only-args.txt
           # This step only runs when the "classes" step found audit classes, so none here is an error.
           if [ "${#ONLY[@]}" -eq 0 ]; then
             echo "::error::no A11yAudit*UITests class found, though the classes step reported some"
             exit 1
           fi
-          printf '%s\n' "${ONLY[@]}" > /tmp/a11y-only-args.txt
           if [ "$MATRIX" = "full" ]; then
             export TEST_RUNNER_RS_A11Y_MATRIX=full
+          elif [ "$MATRIX" = "ipad" ]; then
+            export TEST_RUNNER_RS_A11Y_MATRIX=ipad
           fi
           A11Y_CLASS_DEADLINE=2100
           # Build once, then one xcodebuild per audit class on a freshly rebooted simulator. In one long
@@ -669,7 +685,37 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Check out CI scripts (this repo, scripts only)
+        if: needs.resolve.outputs.matrix == 'ipad' && needs.audit.outputs.present == 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4
+        with:
+          path: ci
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Download iPad audit evidence
+        if: needs.resolve.outputs.matrix == 'ipad' && needs.audit.outputs.present == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          pattern: ios-a11y-evidence-*
+          path: /tmp/a11y-evidence
+
+      - name: Verify iPad audit logs
+        id: verify_ipad
+        if: needs.resolve.outputs.matrix == 'ipad' && needs.audit.outputs.present == 'true'
+        env:
+          PASSES_JSON: ${{ needs.resolve.outputs.passes }}
+          SCREENS_JSON: ${{ needs.audit.outputs.ipad_screens }}
+        run: |
+          set -euo pipefail
+          python3 -I ci/.github/scripts/a11y_audit.py verify-logs \
+            --evidence-dir /tmp/a11y-evidence \
+            --passes-json "$PASSES_JSON" \
+            --screens-json "$SCREENS_JSON"
+
       - name: Post status to Forgejo
+        if: always()
         env:
           HOST: ${{ secrets.FORGEJO_HOST }}
           STATUS_TOKEN: ${{ secrets.FORGEJO_STATUS_TOKEN }}
@@ -677,6 +723,8 @@ jobs:
           CONTEXT: ${{ needs.resolve.outputs.context }}
           MATRIX: ${{ needs.resolve.outputs.matrix }}
           AUDIT_RESULT: ${{ needs.audit.result }}
+          PRESENT: ${{ needs.audit.outputs.present }}
+          VERIFY_OUTCOME: ${{ steps.verify_ipad.outcome }}
         run: |
           set -u
           echo "::add-mask::$STATUS_TOKEN"
@@ -685,8 +733,19 @@ jobs:
             echo "::warning::no resolved commit, not posting a status"
             exit 0
           fi
+          if [ "$MATRIX" = "ipad" ] && [ "$PRESENT" = "false" ]; then
+            echo "::notice::no testIpad audit methods in this source ref; not posting a status"
+            exit 0
+          fi
           STATE="failure"
-          if [ "$AUDIT_RESULT" = "success" ]; then STATE="success"; fi
+          RESULT_DESC="$AUDIT_RESULT"
+          if [ "$AUDIT_RESULT" = "success" ]; then
+            if [ "$MATRIX" != "ipad" ] || [ "$VERIFY_OUTCOME" = "success" ]; then
+              STATE="success"
+            else
+              RESULT_DESC="log verification failed"
+            fi
+          fi
           POSTED=0
           for ATTEMPT in 1 2 3; do
             if curl --fail-with-body -sS \
@@ -694,7 +753,7 @@ jobs:
               -H "Authorization: token $STATUS_TOKEN" \
               -H "Content-Type: application/json" \
               "https://${HOST}/api/v1/repos/hiten/RadioShake/statuses/${HEAD_SHA}" \
-              -d "{\"state\":\"${STATE}\",\"target_url\":\"${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}\",\"description\":\"iOS accessibility audit (${MATRIX}: ${AUDIT_RESULT})\",\"context\":\"${CONTEXT}\"}"; then
+              -d "{\"state\":\"${STATE}\",\"target_url\":\"${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}\",\"description\":\"iOS accessibility audit (${MATRIX}: ${RESULT_DESC})\",\"context\":\"${CONTEXT}\"}"; then
               POSTED=1
               break
             fi

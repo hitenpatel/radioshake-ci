@@ -374,7 +374,7 @@ class A11yAuditWorkflowTests(unittest.TestCase):
         self.assertEqual(set(inp), {"ref", "sha", "matrix"})
         self.assertEqual(inp["ref"]["default"], "main")
         self.assertEqual(inp["matrix"]["type"], "choice")
-        self.assertEqual(inp["matrix"]["options"], ["gate", "full"])
+        self.assertEqual(inp["matrix"]["options"], ["gate", "full", "ipad"])
         self.assertEqual(inp["matrix"]["default"], "gate")
 
     def test_concurrency_keyed_on_the_resolved_ref_without_cancelling(self):
@@ -388,7 +388,7 @@ class A11yAuditWorkflowTests(unittest.TestCase):
         run = st["run"]
         self.assertNotIn("${{", run)
         self.assertIn("github.event.schedule", yaml.safe_dump(st["env"]))
-        self.assertIn("'^(gate|full)$'", run)
+        self.assertIn("'^(gate|full|ipad)$'", run)
         self.assertRegex(run, r"ref must match")
         self.assertIn("17 5 * * 0", yaml.safe_dump(st["env"]) + run)
         for out in ("ref", "sha", "matrix", "passes", "device", "context"):
@@ -398,14 +398,21 @@ class A11yAuditWorkflowTests(unittest.TestCase):
         run = [s for s in self.jobs["resolve"]["steps"] if s.get("id") == "resolve"][0]["run"]
         self.assertIn('["defaultLight","ax5DarkBold"]', run)
         self.assertIn('["defaultDark","ax5Light","contrastLight","contrastDark","xSmallLight"]', run)
+        self.assertIn(
+            '["ipadDefaultLight","ipadAx5DarkBold","ipadLandscapeDefaultLight","ipadLandscapeAx5DarkBold"]',
+            run,
+        )
         self.assertIn("iPhone SE (3rd generation)", run)
         self.assertIn("iPhone 17", run)
-        for ctx in ("ios-a11y-nightly", "ios-a11y-weekly", "ios-a11y"):
+        self.assertIn("iPad Pro 13-inch (M5)", run)
+        for ctx in ("ios-a11y-nightly", "ios-a11y-weekly", "ios-a11y", "ios-a11y-ipad"):
             self.assertIn(ctx, run)
 
     def test_audit_job_shape(self):
         self.assertEqual(self.audit["runs-on"], "macos-26")
         self.assertEqual(self.audit["timeout-minutes"], 240)
+        self.assertEqual(self.audit["outputs"]["present"], "${{ steps.classes.outputs.present }}")
+        self.assertEqual(self.audit["outputs"]["ipad_screens"], "${{ steps.classes.outputs.ipad_screens }}")
         st = self.audit["strategy"]
         self.assertEqual(st["max-parallel"], 2)
         self.assertIs(st["fail-fast"], False)
@@ -413,15 +420,18 @@ class A11yAuditWorkflowTests(unittest.TestCase):
         self.assertIn("fromJSON", st["matrix"]["pass"])
 
     def test_audit_classes_are_found_right_after_the_clone_and_gate_the_build(self):
-        """A source ref without audit classes (main before A11y-1 merges) must not spend a macOS build."""
+        """A source ref without audit classes (main before A11y-1 merges, or pre-iPad refs) must not spend a macOS build."""
         find = "Find audit classes in the source"
         self.assertIn(find, self.asteps)
-        self.assertEqual(self.aorder.index(find), self.aorder.index("Clone source from private host") + 1)
+        self.assertEqual(self.aorder.index("Check out CI scripts (this repo, scripts only)"),
+                         self.aorder.index("Clone source from private host") + 1)
+        self.assertEqual(self.aorder.index(find),
+                         self.aorder.index("Check out CI scripts (this repo, scripts only)") + 1)
         step = self.asteps[find]
         self.assertEqual(step.get("id"), "classes")
-        self.assertNotIn("env", step, "the discovery step holds no secrets")
-        self.assertIn("final class +A11yAudit[A-Za-z0-9_]*UITests", step["run"])
-        self.assertIn('present=', step["run"])
+        self.assertNotIn("secrets.", yaml.safe_dump(step), "the discovery step holds no secrets")
+        self.assertEqual(set(step.get("env", {})), {"MATRIX", "PASS"})
+        self.assertIn("python3 -I ci/.github/scripts/a11y_audit.py check-classes", step["run"])
         gated = ["Set up JDK 21", "macOS preflight", "Install XcodeGen (pinned)",
                  "Assemble shared Debug XCFramework and point symlink at it", "Generate Xcode project",
                  "Boot simulator", "Run accessibility audit passes", "Verify every selected audit test ran"]
@@ -430,13 +440,13 @@ class A11yAuditWorkflowTests(unittest.TestCase):
 
     def test_test_step_selects_methods_per_audit_class_without_retries(self):
         run = self.asteps["Run accessibility audit passes"]["run"]
-        self.assertIn("final class +A11yAudit[A-Za-z0-9_]*UITests", run)
-        self.assertIn("testGate", run)
-        self.assertIn("testFull", run)
+        self.assertIn('python3 -I "$GITHUB_WORKSPACE/ci/.github/scripts/a11y_audit.py" select-tests', run)
         self.assertNotIn("-retry-tests-on-failure", self.text)
         self.assertNotIn("-test-iterations", self.text)
         self.assertEqual(run.count("TEST_RUNNER_RS_A11Y_MATRIX=full"), 1)
+        self.assertEqual(run.count("TEST_RUNNER_RS_A11Y_MATRIX=ipad"), 1)
         self.assertRegex(run, r'if \[ "\$MATRIX" = "full" \]; then\s+export TEST_RUNNER_RS_A11Y_MATRIX=full')
+        self.assertRegex(run, r'elif \[ "\$MATRIX" = "ipad" \]; then\s+export TEST_RUNNER_RS_A11Y_MATRIX=ipad')
         self.assertIn("A11yAudit", run)
 
     def test_each_audit_class_runs_alone_on_a_rebooted_simulator(self):
@@ -453,27 +463,41 @@ class A11yAuditWorkflowTests(unittest.TestCase):
         self.assertIn('exit "$STATUS"', run)
 
     SWIFT_VARIANTS = {
-        "A11yAuditPlainUITests": "final class A11yAuditPlainUITests: XCTestCase {}",
-        "A11yAuditAttrUITests": "@MainActor final class A11yAuditAttrUITests: XCTestCase {}",
-        "A11yAuditTwoAttrUITests": "  @available(iOS 17, *) @MainActor final class A11yAuditTwoAttrUITests: XCTestCase {}",
+        "A11yAuditPlainUITests": "final class A11yAuditPlainUITests: XCTestCase { func testGateDefaultLight() {} }",
+        "A11yAuditAttrUITests": "@MainActor final class A11yAuditAttrUITests: XCTestCase { func testGateDefaultLight() {} }",
+        "A11yAuditTwoAttrUITests": "  @available(iOS 17, *) @MainActor final class A11yAuditTwoAttrUITests: XCTestCase { func testGateDefaultLight() {} }",
     }
 
-    def _discovery(self, files, inventory):
+    def _discovery(self, files, inventory, matrix="gate", pass_name="defaultLight"):
         """Run the 'classes' step in a scratch tree; returns (exit code, GITHUB_OUTPUT text, stdout)."""
         run = self.asteps["Find audit classes in the source"]["run"]
         with tempfile.TemporaryDirectory() as tmp:
+            os.symlink(ROOT, os.path.join(tmp, "ci"))
             d = os.path.join(tmp, "src", "ios", "UITests", "RadioShakeUITests", "A11y")
             os.makedirs(d)
             for name, body in files.items():
                 with open(os.path.join(d, name), "w") as fh:
                     fh.write(body + "\n")
-            if inventory:
+            if inventory is not None and inventory is not False:
                 os.makedirs(os.path.join(tmp, "src", "ios", "a11y"))
                 with open(os.path.join(tmp, "src", "ios", "a11y", "inventory.json"), "w") as fh:
-                    fh.write("{}")
+                    if isinstance(inventory, dict):
+                        json.dump(inventory, fh)
+                    else:
+                        fh.write("{}")
             out = os.path.join(tmp, "out")
-            r = subprocess.run(["bash", "-c", run], cwd=tmp, capture_output=True, text=True,
-                               env={"PATH": "/usr/bin:/bin", "GITHUB_OUTPUT": out})
+            r = subprocess.run(
+                ["bash", "-c", run],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "GITHUB_OUTPUT": out,
+                    "MATRIX": matrix,
+                    "PASS": pass_name,
+                },
+            )
             text = open(out).read() if os.path.exists(out) else ""
             return r.returncode, text, r.stdout
 
@@ -483,38 +507,170 @@ class A11yAuditWorkflowTests(unittest.TestCase):
             self.assertEqual((code, out.strip()), (0, "present=true"), cls)
 
     def test_discovery_ignores_commented_declarations_and_other_classes(self):
-        files = {"A11yAuditCommentedUITests.swift": "// final class A11yAuditCommentedUITests",
-                 "A11yAuditOtherUITests.swift": "final class Helper {}"}
+        files = {
+            "A11yAuditCommentedUITests.swift": "// final class A11yAuditCommentedUITests { func testGateDefaultLight() {} }",
+            "A11yAuditOtherUITests.swift": "final class Helper { func testGateDefaultLight() {} }",
+            "A11yAuditNoMethodUITests.swift": "final class A11yAuditNoMethodUITests: XCTestCase {}",
+        }
         self.assertEqual(self._discovery(files, inventory=False)[:2], (0, "present=false\n"))
 
     def test_no_classes_without_an_inventory_still_skips(self):
         self.assertEqual(self._discovery({}, inventory=False)[:2], (0, "present=false\n"))
 
     def test_no_classes_with_an_inventory_is_an_error(self):
-        code, out, stdout = self._discovery({"A11yAuditXUITests.swift": "class A11yAuditXUITests {}"}, inventory=True)
+        code, out, stdout = self._discovery(
+            {"A11yAuditXUITests.swift": "class A11yAuditXUITests { func testGateDefaultLight() {} }"},
+            inventory=True,
+        )
         self.assertNotEqual(code, 0)
         self.assertNotIn("present=", out)
         self.assertIn("::error::", stdout)
 
+    def test_ipad_discovery_branches(self):
+        # Old ref with inventory.json but no testIpad method: skips cleanly with notice.
+        code, out, stdout = self._discovery(
+            {"A11yAuditHomeUITests.swift": "final class A11yAuditHomeUITests: XCTestCase { func testGateDefaultLight() {} }"},
+            inventory={"screens": []},
+            matrix="ipad",
+            pass_name="ipadDefaultLight",
+        )
+        self.assertEqual((code, out.strip()), (0, "present=false"))
+        self.assertIn("::notice::", stdout)
+
+        # Matching five classes in ipadAudit: succeeds and emits ipad_screens.
+        expected = {
+            f"A11yAuditC{i}UITests": [f"screen{i}a", f"screen{i}b"] if i < 5 else ["screen5"]
+            for i in range(1, 6)
+        }
+        files = {
+            f"{cls}.swift": f"@MainActor final class {cls}: XCTestCase {{ func testIpadDefaultLight() {{}} }}"
+            for cls in expected
+        }
+        files["A11yAuditPhoneOnlyUITests.swift"] = (
+            "final class A11yAuditPhoneOnlyUITests: XCTestCase { func testGateDefaultLight() {} }"
+        )
+        code, out, _ = self._discovery(files, inventory={"ipadAudit": expected}, matrix="ipad", pass_name="ipadDefaultLight")
+        self.assertEqual(code, 0)
+        parsed = dict(line.split("=", 1) for line in out.splitlines())
+        self.assertEqual(parsed["present"], "true")
+        self.assertEqual(len(json.loads(parsed["ipad_screens"])), 9)
+
+        # Missing one expected class: fails.
+        missing_one = dict(files)
+        del missing_one["A11yAuditC5UITests.swift"]
+        code, out, stdout = self._discovery(
+            missing_one, inventory={"ipadAudit": expected}, matrix="ipad", pass_name="ipadDefaultLight"
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("::error::", stdout)
+
     def test_run_step_selects_attributed_classes_and_fails_when_none_found(self):
         run = self.asteps["Run accessibility audit passes"]["run"]
-        pre = run[run.index("CLASS_RE="):run.index('printf \'%s\\n\' "${ONLY[@]}"')]
+        pre = run[run.index('python3 -I "$GITHUB_WORKSPACE'):run.index('if [ "$MATRIX" = "full" ]')]
         for cls, line in self.SWIFT_VARIANTS.items():
             with tempfile.TemporaryDirectory() as tmp:
+                os.symlink(ROOT, os.path.join(tmp, "ci"))
                 d = os.path.join(tmp, "UITests", "RadioShakeUITests", "A11y")
                 os.makedirs(d)
                 with open(os.path.join(d, f"{cls}.swift"), "w") as fh:
                     fh.write(line + "\n")
-                script = 'set -euo pipefail\nMETHOD=testGateLight\n' + pre + 'printf "%s\\n" "${ONLY[@]}"\n'
-                r = subprocess.run(["bash", "-c", script], cwd=tmp, capture_output=True, text=True,
-                                   env={"PATH": "/usr/bin:/bin"})
-                self.assertEqual(r.stdout.strip(), f"-only-testing:RadioShakeUITests/{cls}/testGateLight", (cls, r.stderr))
+                # Add a class without the target method to verify it is not selected.
+                with open(os.path.join(d, "A11yAuditOtherUITests.swift"), "w") as fh:
+                    fh.write("final class A11yAuditOtherUITests: XCTestCase { func testIpadDefaultLight() {} }\n")
+                out_args = os.path.join(tmp, "only-args.txt")
+                script = (
+                    'set -euo pipefail\n'
+                    + pre.replace("/tmp/a11y-only-args.txt", out_args)
+                    + 'printf "%s\\n" "${ONLY[@]}"\n'
+                )
+                r = subprocess.run(
+                    ["bash", "-c", script],
+                    cwd=tmp,
+                    capture_output=True,
+                    text=True,
+                    env={
+                        "PATH": "/usr/bin:/bin",
+                        "GITHUB_WORKSPACE": tmp,
+                        "MATRIX": "gate",
+                        "PASS": "defaultLight",
+                    },
+                )
+                self.assertEqual(
+                    r.stdout.strip(),
+                    f"-only-testing:RadioShakeUITests/{cls}/testGateDefaultLight",
+                    (cls, r.stderr),
+                )
         with tempfile.TemporaryDirectory() as tmp:
+            os.symlink(ROOT, os.path.join(tmp, "ci"))
             os.makedirs(os.path.join(tmp, "UITests", "RadioShakeUITests", "A11y"))
-            script = 'set -euo pipefail\nMETHOD=testGateLight\n' + pre
-            r = subprocess.run(["bash", "-c", script], cwd=tmp, capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"})
+            out_args = os.path.join(tmp, "only-args.txt")
+            script = 'set -euo pipefail\n' + pre.replace("/tmp/a11y-only-args.txt", out_args)
+            r = subprocess.run(
+                ["bash", "-c", script],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "GITHUB_WORKSPACE": tmp,
+                    "MATRIX": "gate",
+                    "PASS": "defaultLight",
+                },
+            )
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("::error::", r.stdout)
+
+    def test_macos_preflight_checks_resolved_device_without_silent_fallback(self):
+        step = self.asteps["macOS preflight"]
+        self.assertEqual(step["env"]["DEVICE"], "${{ needs.resolve.outputs.device }}")
+        run = step["run"]
+        self.assertNotIn("iPhone 17", run)
+        check = "set -euo pipefail\n" + run[run.index('echo "=== ${DEVICE}'):]
+
+        def run_device_check(device, devices_json, devicetypes_json):
+            with tempfile.TemporaryDirectory() as tmp:
+                fake_xcrun = os.path.join(tmp, "xcrun")
+                with open(fake_xcrun, "w") as fh:
+                    fh.write(
+                        "#!/bin/bash\n"
+                        'if [ "$3" = "devices" ]; then printf "%s" "$FAKE_DEVICES"; exit 0; fi\n'
+                        'if [ "$3" = "devicetypes" ]; then printf "%s" "$FAKE_TYPES"; exit 0; fi\n'
+                        "exit 1\n"
+                    )
+                os.chmod(fake_xcrun, 0o755)
+                env = {
+                    "PATH": tmp + ":/usr/bin:/bin",
+                    "SIM_OS": "26.5",
+                    "DEVICE": device,
+                    "FAKE_DEVICES": json.dumps(devices_json),
+                    "FAKE_TYPES": json.dumps(devicetypes_json),
+                }
+                return subprocess.run(["bash", "-c", check], env=env, capture_output=True, text=True)
+
+        runtime = "com.apple.CoreSimulator.SimRuntime.iOS-26-5"
+        # Available directly as a simulator device.
+        r1 = run_device_check(
+            "iPad Pro 13-inch (M5)",
+            {"devices": {runtime: [{"name": "iPad Pro 13-inch (M5)", "udid": "1"}]}},
+            {"devicetypes": []},
+        )
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        # Available as a device type (to be created in Boot simulator).
+        r2 = run_device_check(
+            "iPad Pro 13-inch (M5)",
+            {"devices": {runtime: [{"name": "iPhone 17", "udid": "1"}]}},
+            {"devicetypes": [{"name": "iPad Pro 13-inch (M5)", "identifier": "id"}]},
+        )
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        # Missing M5 (only M4 exists): fails clearly, no silent fallback.
+        r3 = run_device_check(
+            "iPad Pro 13-inch (M5)",
+            {"devices": {runtime: [{"name": "iPad Pro 13-inch (M4)", "udid": "1"}]}},
+            {"devicetypes": [{"name": "iPad Pro 13-inch (M4)", "identifier": "id"}]},
+        )
+        self.assertEqual(r3.returncode, 1)
+        self.assertIn("::error::", r3.stdout)
+        self.assertIn("iPad Pro 13-inch (M5)", r3.stdout)
 
     def test_verify_step_errors_on_a_missing_selection_file(self):
         run = self.asteps["Verify every selected audit test ran"]["run"]
@@ -630,20 +786,103 @@ class A11yAuditWorkflowTests(unittest.TestCase):
         self.assertIn("needs.resolve.outputs.device", st["env"]["DEVICE"])
         self.assertIn("simctl create", st["run"])
 
-    def test_report_job_posts_the_right_contexts_and_never_fails(self):
+    def test_report_job_posts_the_right_contexts_and_verifies_ipad_logs(self):
         rep = self.jobs["report"]
         self.assertEqual(rep["if"], "always()")
         self.assertIn("audit", rep["needs"])
         self.assertIn("resolve", rep["needs"])
-        run = rep["steps"][0]["run"]
-        env = yaml.safe_dump(rep["steps"][0]["env"])
+        rsteps = {s["name"]: s for s in rep["steps"] if "name" in s}
+        rorder = [s.get("name") for s in rep["steps"]]
+
+        # iPad log verification steps run only for matrix=ipad when present=true, before status posting.
+        ipad_cond = "needs.resolve.outputs.matrix == 'ipad' && needs.audit.outputs.present == 'true'"
+        for name in ("Check out CI scripts (this repo, scripts only)", "Download iPad audit evidence", "Verify iPad audit logs"):
+            self.assertIn(name, rsteps, name)
+            self.assertEqual(rsteps[name]["if"], ipad_cond, name)
+        self.assertLess(rorder.index("Download iPad audit evidence"), rorder.index("Verify iPad audit logs"))
+        self.assertLess(rorder.index("Verify iPad audit logs"), rorder.index("Post status to Forgejo"))
+        self.assertEqual(rsteps["Verify iPad audit logs"]["id"], "verify_ipad")
+        self.assertIn("python3 -I ci/.github/scripts/a11y_audit.py verify-logs", rsteps["Verify iPad audit logs"]["run"])
+
+        post = rsteps["Post status to Forgejo"]
+        self.assertEqual(post["if"], "always()")
+        run = post["run"]
+        env = yaml.safe_dump(post["env"])
         self.assertIn("needs.resolve.outputs.context", env)
         self.assertIn("needs.audit.result", env)
+        self.assertIn("needs.audit.outputs.present", env)
+        self.assertIn("steps.verify_ipad.outcome", env)
         self.assertIn('"success"', run)
         self.assertNotIn("exit 1", run)
         self.assertIn("::warning::", run)
         self.assertIn("STATUS_TOKEN", env)
         self.assertNotIn("FORGEJO_CLONE_TOKEN", yaml.safe_dump(rep))
+
+        # Execute Post status to Forgejo with a fake curl to test every status branch.
+        def run_post(matrix, audit_result, present, verify_outcome):
+            with tempfile.TemporaryDirectory() as tmp:
+                posted = os.path.join(tmp, "posted.json")
+                fake_curl = os.path.join(tmp, "curl")
+                with open(fake_curl, "w") as fh:
+                    fh.write(
+                        "#!/bin/bash\n"
+                        'while [ "$#" -gt 0 ]; do\n'
+                        '  if [ "$1" = "-d" ]; then printf "%s" "$2" > "$POSTED_OUT"; fi\n'
+                        '  shift\n'
+                        'done\n'
+                        'exit 0\n'
+                    )
+                os.chmod(fake_curl, 0o755)
+                r = subprocess.run(
+                    ["bash", "-c", run],
+                    env={
+                        "PATH": tmp + ":/usr/bin:/bin",
+                        "POSTED_OUT": posted,
+                        "HOST": "example.test",
+                        "STATUS_TOKEN": "tok",
+                        "HEAD_SHA": "a" * 40,
+                        "CONTEXT": "ios-a11y-ipad" if matrix == "ipad" else "ios-a11y",
+                        "MATRIX": matrix,
+                        "AUDIT_RESULT": audit_result,
+                        "PRESENT": present,
+                        "VERIFY_OUTCOME": verify_outcome,
+                        "GITHUB_SERVER_URL": "https://github.com",
+                        "GITHUB_REPOSITORY": "o/r",
+                        "GITHUB_RUN_ID": "123",
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                payload = None
+                if os.path.exists(posted):
+                    with open(posted, encoding="utf-8") as fh:
+                        payload = json.load(fh)
+                return r.returncode, payload, r.stdout
+
+        # matrix=ipad, present=false -> no status posted, notice emitted.
+        rc, payload, out = run_post("ipad", "success", "false", "skipped")
+        self.assertEqual((rc, payload), (0, None))
+        self.assertIn("::notice::", out)
+
+        # matrix=ipad, present=true, audit=success, verify=success -> posts success with ios-a11y-ipad.
+        rc, payload, _ = run_post("ipad", "success", "true", "success")
+        self.assertEqual(rc, 0)
+        self.assertEqual((payload["state"], payload["context"]), ("success", "ios-a11y-ipad"))
+
+        # matrix=ipad, present=true, audit=success, verify=failure -> posts failure (no false green).
+        rc, payload, _ = run_post("ipad", "success", "true", "failure")
+        self.assertEqual(rc, 0)
+        self.assertEqual((payload["state"], payload["context"]), ("failure", "ios-a11y-ipad"))
+
+        # matrix=gate, audit=success, verify=skipped -> posts success with ios-a11y (unchanged).
+        rc, payload, _ = run_post("gate", "success", "true", "skipped")
+        self.assertEqual(rc, 0)
+        self.assertEqual((payload["state"], payload["context"]), ("success", "ios-a11y"))
+
+        # matrix=full, audit=failure -> posts failure.
+        rc, payload, _ = run_post("full", "failure", "true", "skipped")
+        self.assertEqual(rc, 0)
+        self.assertEqual((payload["state"], payload["context"]), ("failure", "ios-a11y"))
 
 
 HARD_SHELL = "/bin/bash --noprofile --norc -p -eo pipefail {0}"
