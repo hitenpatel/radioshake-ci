@@ -109,13 +109,18 @@ SCREEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
 
 
 def inventory_declares_ipad(inventory_path):
-    """True when the source inventory carries an 'ipadAudit' key (an iPad-aware ref)."""
+    """True when the source inventory carries an 'ipadAudit' key (an iPad-aware ref). Only a missing inventory or a
+    readable one without the key counts as pre-iPad; an unreadable or malformed inventory raises ValueError."""
+    if not os.path.exists(inventory_path):
+        return False
     try:
         with open(inventory_path, encoding="utf-8") as fh:
             data = json.load(fh)
-    except (OSError, ValueError):
-        return False
-    return isinstance(data, dict) and "ipadAudit" in data
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"could not read {inventory_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{inventory_path} root must be a JSON object")
+    return "ipadAudit" in data
 
 
 def load_ipad_audit(inventory_path):
@@ -155,7 +160,12 @@ def cmd_check_classes(args):
     matched, has_any_ipad = discover_classes(args.a11y_dir, method)
     if args.matrix == "ipad":
         if not has_any_ipad:
-            if inventory_declares_ipad(args.inventory):
+            try:
+                declares = inventory_declares_ipad(args.inventory)
+            except ValueError as exc:
+                print(f"::error::{exc}")
+                return 1
+            if declares:
                 print(f"::error::{args.inventory} declares ipadAudit but no testIpad audit method was found")
                 return 1
             write_github_output(args.github_output, {"present": "false"})

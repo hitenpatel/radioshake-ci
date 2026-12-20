@@ -520,6 +520,26 @@ class A11yAuditWorkflowTests(unittest.TestCase):
         files = {"A11yAuditNoMethodUITests.swift": "final class A11yAuditNoMethodUITests: XCTestCase {}"}
         self.assertEqual(self._discovery(files, inventory=True)[:2], (0, "present=true\n"))
 
+    def test_ipad_discovery_fails_on_a_malformed_inventory_without_ipad_methods(self):
+        files = {"A11yAuditPlainUITests.swift": self.SWIFT_VARIANTS["A11yAuditPlainUITests"]}
+        run = self.asteps["Find audit classes in the source"]["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            os.symlink(ROOT, os.path.join(tmp, "ci"))
+            d = os.path.join(tmp, "src", "ios", "UITests", "RadioShakeUITests", "A11y")
+            os.makedirs(d)
+            with open(os.path.join(d, "A11yAuditPlainUITests.swift"), "w") as fh:
+                fh.write(files["A11yAuditPlainUITests.swift"] + "\n")
+            os.makedirs(os.path.join(tmp, "src", "ios", "a11y"))
+            with open(os.path.join(tmp, "src", "ios", "a11y", "inventory.json"), "w") as fh:
+                fh.write("{not json")
+            out = os.path.join(tmp, "out")
+            r = subprocess.run(["bash", "-c", run], cwd=tmp, capture_output=True, text=True,
+                               env={"PATH": "/usr/bin:/bin", "GITHUB_OUTPUT": out, "MATRIX": "ipad",
+                                    "PASS": "ipadDefaultLight"})
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("::error::", r.stdout)
+            self.assertFalse(os.path.exists(out) and "present=" in open(out).read())
+
     def test_ipad_discovery_fails_when_the_inventory_declares_ipad_but_no_method_exists(self):
         files = {"A11yAuditPlainUITests.swift": self.SWIFT_VARIANTS["A11yAuditPlainUITests"]}
         inventory = {"ipadAudit": {"A11yAuditPlainUITests": ["home"]}}
