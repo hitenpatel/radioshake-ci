@@ -205,7 +205,7 @@ def watch_loop(
                         self_pid=self_pid,
                     )
                     # An attempt that found no app process (still building or launching) keeps the budget for a real hang.
-                    # Only a real sample starts the cooldown; a failed lookup is retried at the next poll.
+                    # Only a real sample starts the cooldown, so the next trigger can sample at once after a failed lookup.
                     if event.get("pids"):
                         samples_taken += 1
                         last_sample_time = now
