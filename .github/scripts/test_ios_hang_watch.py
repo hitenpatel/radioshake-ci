@@ -201,7 +201,9 @@ class HangWatchTests(unittest.TestCase):
             w.watch_loop(log_path=log, out_dir=out, stop_file=stop, stall=240.0, interval=30.0, max_samples=1,
                          gap=120.0, clock=clock, sleep=sleep, runner=runner, self_pid=99999)
             events = [json.loads(line) for line in (out / "events.jsonl").read_text().splitlines()]
-            self.assertEqual([e["pids"] for e in events], [[], [], [555]])
+            self.assertEqual([e["pids"] for e in events][-1], [555])
+            self.assertTrue(all(e["pids"] == [] for e in events[:-1]))
+            self.assertEqual(events[-1]["t"], 240.0)
             self.assertEqual(len(sample_calls), 1)
             self.assertTrue(sample_calls[0][-1].endswith("sample-1-555.txt"))
 
@@ -334,3 +336,30 @@ class HangWatchTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TermSignalTest(unittest.TestCase):
+    def test_sigterm_kills_a_running_sample_child(self):
+        import signal as _signal, subprocess as _sp, sys as _sys, time as _time  # noqa: E401
+        with tempfile.TemporaryDirectory() as tmp:
+            pidfile = Path(tmp) / "child.pid"
+            code = (
+                "import sys, subprocess, signal, os; sys.path.insert(0, %r); import ios_hang_watch as w; "
+                "signal.signal(signal.SIGTERM, w._exit_on_term); "
+                "subprocess.run(['sh', '-c', 'echo $$ > %s; exec sleep 30'])"
+            ) % (str(Path(w.__file__).parent), pidfile)
+            proc = _sp.Popen([_sys.executable, "-c", code])
+            for _ in range(100):
+                if pidfile.exists() and pidfile.read_text().strip():
+                    break
+                _time.sleep(0.05)
+            child = int(pidfile.read_text().strip())
+            proc.send_signal(_signal.SIGTERM)
+            proc.wait(timeout=10)
+            _time.sleep(0.2)
+            try:
+                os.kill(child, 0)
+                alive = True
+            except ProcessLookupError:
+                alive = False
+            self.assertFalse(alive)

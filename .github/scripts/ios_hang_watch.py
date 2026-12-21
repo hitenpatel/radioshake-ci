@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -194,7 +195,6 @@ def watch_loop(
 
             if reason is not None and samples_taken < max_samples:
                 if last_sample_time is None or (now - last_sample_time) >= gap:
-                    last_sample_time = now
                     event = capture_sample(
                         out_dir=out_dir,
                         sample_index=samples_taken + 1,
@@ -205,8 +205,10 @@ def watch_loop(
                         self_pid=self_pid,
                     )
                     # An attempt that found no app process (still building or launching) keeps the budget for a real hang.
+                    # Only a real sample starts the cooldown; a failed lookup is retried at the next poll.
                     if event.get("pids"):
                         samples_taken += 1
+                        last_sample_time = now
         except Exception:
             pass
 
@@ -235,8 +237,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _exit_on_term(signum, frame):
+    # SystemExit unwinds through subprocess.run, which kills a running `sample` child instead of orphaning it.
+    raise SystemExit(0)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
+    signal.signal(signal.SIGTERM, _exit_on_term)
     return watch_loop(
         log_path=args.log,
         out_dir=args.out,
