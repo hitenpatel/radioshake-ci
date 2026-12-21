@@ -173,6 +173,38 @@ class HangWatchTests(unittest.TestCase):
             self.assertTrue(sample_calls[0][-1].endswith("sample-1-555.txt"))
             self.assertTrue(sample_calls[1][-1].endswith("sample-2-555.txt"))
 
+    def test_attempts_without_an_app_process_keep_the_sample_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "test.log"
+            out = root / "hang"
+            stop = root / "stop"
+            log.write_text("App is not idle\n")
+
+            clock = FakeClock(0.0)
+            sample_calls = []
+
+            def runner(argv, timeout):
+                if argv[0] == "pgrep":
+                    # No app until t=240 (still building), then one process.
+                    return SimpleNamespace(returncode=0, stdout="555\n") if clock.now >= 240.0 else SimpleNamespace(returncode=1, stdout="")
+                sample_calls.append(list(argv))
+                return SimpleNamespace(returncode=0, stdout="")
+
+            def sleep(dt):
+                clock.advance(dt)
+                with log.open("a") as fh:
+                    fh.write("App is not idle\n")
+                if clock.now >= 400.0:
+                    stop.touch()
+
+            w.watch_loop(log_path=log, out_dir=out, stop_file=stop, stall=240.0, interval=30.0, max_samples=1,
+                         gap=120.0, clock=clock, sleep=sleep, runner=runner, self_pid=99999)
+            events = [json.loads(line) for line in (out / "events.jsonl").read_text().splitlines()]
+            self.assertEqual([e["pids"] for e in events], [[], [], [555]])
+            self.assertEqual(len(sample_calls), 1)
+            self.assertTrue(sample_calls[0][-1].endswith("sample-1-555.txt"))
+
     def test_missing_pid_is_recorded(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

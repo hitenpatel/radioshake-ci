@@ -194,17 +194,19 @@ def watch_loop(
 
             if reason is not None and samples_taken < max_samples:
                 if last_sample_time is None or (now - last_sample_time) >= gap:
-                    samples_taken += 1
                     last_sample_time = now
-                    capture_sample(
+                    event = capture_sample(
                         out_dir=out_dir,
-                        sample_index=samples_taken,
+                        sample_index=samples_taken + 1,
                         reason=reason,
                         timestamp=now,
                         process_pattern=process_pattern,
                         runner=runner,
                         self_pid=self_pid,
                     )
+                    # An attempt that found no app process (still building or launching) keeps the budget for a real hang.
+                    if event.get("pids"):
+                        samples_taken += 1
         except Exception:
             pass
 

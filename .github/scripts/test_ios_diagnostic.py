@@ -344,7 +344,7 @@ else: sys.exit(3)
                     '#!/bin/sh\n'
                     'printf "%s\\n" "$@" > "$WATCH_ARGS"\n'
                     'if [ "${WRITE_SAMPLE:-0}" = "1" ]; then printf "{}\\n" > "$EVIDENCE/hang/events.jsonl"; fi\n'
-                    'if [ "${IGNORE_STOP:-0}" = "1" ]; then trap "printf killed > \\"$WATCH_DONE\\"; exit 0" TERM; while :; do sleep 0.05; done; fi\n'
+                    'if [ "${IGNORE_STOP:-0}" = "1" ]; then trap "printf killed > \\"$WATCH_DONE\\"" TERM; while :; do sleep 0.05; done; fi\n'
                     'while [ ! -f "$STOP_FILE" ]; do sleep 0.05; done\n'
                     'printf "stopped\\n" > "$WATCH_DONE"\n'
                     'exit 0\n'
@@ -367,7 +367,7 @@ else: sys.exit(3)
                     'IGNORE_STOP':'1' if ignore_stop else '0',
                     'HANG_WATCH_GRACE':'1',
                 }
-                result=subprocess.run(['bash','-u','-c',patched+'\ntest_one'],cwd=root,env=env,capture_output=True,text=True)
+                result=subprocess.run(['bash','-u','-c',patched+'\ntest_one'],cwd=root,env=env,capture_output=True,text=True,timeout=60)
                 self.assertEqual(result.returncode, xcode_rc, result.stderr)
                 self.assertTrue(stop_file.exists())
                 self.assertEqual((root/'watch-done').read_text().strip(), 'killed' if ignore_stop else 'stopped')
