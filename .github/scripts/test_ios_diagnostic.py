@@ -334,8 +334,8 @@ else: sys.exit(3)
         self.assertIn('.github/scripts/ios_hang_watch.py', checkout['with']['sparse-checkout'])
         script=next(s['run'] for s in steps if s.get('name')=='Build and test one class')
         function=next(line.strip() for line in script.splitlines() if line.strip().startswith('test_one()'))
-        for xcode_rc, write_sample in ((0, False), (65, False), (65, True)):
-            with self.subTest(xcode_rc=xcode_rc, write_sample=write_sample), tempfile.TemporaryDirectory() as tmp:
+        for xcode_rc, write_sample, ignore_stop in ((0, False, False), (65, False, False), (65, True, False), (65, False, True)):
+            with self.subTest(xcode_rc=xcode_rc, write_sample=write_sample, ignore_stop=ignore_stop), tempfile.TemporaryDirectory() as tmp:
                 root=Path(tmp); (root/'src/ios').mkdir(parents=True); (root/'bin').mkdir(); (root/'evidence').mkdir()
                 stop_file=root/'hang-watch.stop'
                 patched=function.replace('/tmp/ios-hang-watch.stop', str(stop_file))
@@ -344,6 +344,7 @@ else: sys.exit(3)
                     '#!/bin/sh\n'
                     'printf "%s\\n" "$@" > "$WATCH_ARGS"\n'
                     'if [ "${WRITE_SAMPLE:-0}" = "1" ]; then printf "{}\\n" > "$EVIDENCE/hang/events.jsonl"; fi\n'
+                    'if [ "${IGNORE_STOP:-0}" = "1" ]; then trap "printf killed > \\"$WATCH_DONE\\"; exit 0" TERM; while :; do sleep 0.05; done; fi\n'
                     'while [ ! -f "$STOP_FILE" ]; do sleep 0.05; done\n'
                     'printf "stopped\\n" > "$WATCH_DONE"\n'
                     'exit 0\n'
@@ -363,11 +364,13 @@ else: sys.exit(3)
                     'WATCH_DONE':str(root/'watch-done'),
                     'STOP_FILE':str(stop_file),
                     'WRITE_SAMPLE':'1' if write_sample else '0',
+                    'IGNORE_STOP':'1' if ignore_stop else '0',
+                    'HANG_WATCH_GRACE':'1',
                 }
                 result=subprocess.run(['bash','-u','-c',patched+'\ntest_one'],cwd=root,env=env,capture_output=True,text=True)
                 self.assertEqual(result.returncode, xcode_rc, result.stderr)
                 self.assertTrue(stop_file.exists())
-                self.assertEqual((root/'watch-done').read_text().strip(), 'stopped')
+                self.assertEqual((root/'watch-done').read_text().strip(), 'killed' if ignore_stop else 'stopped')
                 self.assertEqual(
                     (root/'watch-args').read_text().splitlines(),
                     [
@@ -375,6 +378,7 @@ else: sys.exit(3)
                         '--log', str(root/'evidence/test.log'),
                         '--out', str(root/'evidence/hang'),
                         '--stop-file', str(stop_file),
+                        '--process-pattern', '/Devices/12345678-1234-4234-8234-123456789ABC/.*/RadioShake\\.app/RadioShake( |$)',
                     ],
                 )
                 self.assertEqual((root/'evidence/hang').exists(), write_sample)
