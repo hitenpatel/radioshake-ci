@@ -258,7 +258,7 @@ class HostTests(unittest.TestCase):
         script.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$TRACE"\n')
         script.chmod(0o755)
         fake_python = root / 'bin/python3'
-        fake_python.write_text('#!/bin/sh\nprintf "%s\\n" "$1" > "$ROUTE"\nshift 4\nexec "$@"\n')
+        fake_python.write_text('#!/bin/sh\ncase "${1:-}" in *ios_hang_watch.py) exit 0;; esac\nprintf "%s\\n" "$1" > "$ROUTE"\nshift 4\nexec "$@"\n')
         fake_python.chmod(0o755)
         old = 'RadioShakeUITests/ThemeUITests/test_system_coldUnforcedLaunch_onDarkDevice'
         new = 'RadioShakeUITests/HostAppearanceStimulusUITests/test_hostDark_beforeInvocation_noModifier_coldReference'

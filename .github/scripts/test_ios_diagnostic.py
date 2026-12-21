@@ -187,7 +187,7 @@ class StructureTests(unittest.TestCase):
             root=Path(tmp); (root/'src/ios').mkdir(parents=True); (root/'bin').mkdir()
             for executable in ('python3','xcodebuild'):
                 stub=root/'bin'/executable
-                stub.write_text('#!/bin/sh\nprintf "%s\\n" "$0" "$@" > "$CALLS"\nexit 65\n'); stub.chmod(0o755)
+                stub.write_text('#!/bin/sh\ncase "${1:-}" in *ios_hang_watch.py) exit 0;; esac\nprintf "%s\\n" "$0" "$@" > "$CALLS"\nexit 65\n'); stub.chmod(0o755)
             for selector in (selected,'RadioShakeUITests/ThemeUITests/test_other'):
                 env={**os.environ,'PATH':str(root/'bin')+os.pathsep+os.environ['PATH'],'GITHUB_WORKSPACE':str(root),'CALLS':str(root/'calls'),'UDID':udid,'EVIDENCE':str(root/'evidence'),'SELECTOR':selector}
                 result=subprocess.run(['bash','-u','-c',function+'\ntest_one'],cwd=root,env=env,capture_output=True,text=True)
@@ -325,3 +325,56 @@ else: sys.exit(3)
         self.assertIn('unset AUTH TOKEN HOST',text)
         for step in wf['jobs']['diagnostic']['steps']:
             self.assertNotIn('${{ inputs.',step.get('run',''))
+
+    def test_hang_watcher_started_stopped_preserves_exit_and_cleans_empty_dir(self):
+        import yaml
+        workflow=yaml.safe_load((Path(__file__).resolve().parents[1]/'workflows'/'ios-diagnostic-tests.yml').read_text())
+        steps=workflow['jobs']['diagnostic']['steps']
+        checkout=next(s for s in steps if s.get('name')=='Check out trusted CI scripts')
+        self.assertIn('.github/scripts/ios_hang_watch.py', checkout['with']['sparse-checkout'])
+        script=next(s['run'] for s in steps if s.get('name')=='Build and test one class')
+        function=next(line.strip() for line in script.splitlines() if line.strip().startswith('test_one()'))
+        for xcode_rc, write_sample in ((0, False), (65, False), (65, True)):
+            with self.subTest(xcode_rc=xcode_rc, write_sample=write_sample), tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp); (root/'src/ios').mkdir(parents=True); (root/'bin').mkdir(); (root/'evidence').mkdir()
+                stop_file=root/'hang-watch.stop'
+                patched=function.replace('/tmp/ios-hang-watch.stop', str(stop_file))
+                watch_stub=root/'bin/python3'
+                watch_stub.write_text(
+                    '#!/bin/sh\n'
+                    'printf "%s\\n" "$@" > "$WATCH_ARGS"\n'
+                    'if [ "${WRITE_SAMPLE:-0}" = "1" ]; then printf "{}\\n" > "$EVIDENCE/hang/events.jsonl"; fi\n'
+                    'while [ ! -f "$STOP_FILE" ]; do sleep 0.05; done\n'
+                    'printf "stopped\\n" > "$WATCH_DONE"\n'
+                    'exit 0\n'
+                )
+                watch_stub.chmod(0o755)
+                xcode_stub=root/'bin/xcodebuild'
+                xcode_stub.write_text(f'#!/bin/sh\nsleep 0.1\nexit {xcode_rc}\n')
+                xcode_stub.chmod(0o755)
+                env={
+                    **os.environ,
+                    'PATH':str(root/'bin')+os.pathsep+os.environ['PATH'],
+                    'GITHUB_WORKSPACE':str(root),
+                    'UDID':'12345678-1234-4234-8234-123456789ABC',
+                    'EVIDENCE':str(root/'evidence'),
+                    'SELECTOR':'RadioShakeUITests/ExampleTests/testOne',
+                    'WATCH_ARGS':str(root/'watch-args'),
+                    'WATCH_DONE':str(root/'watch-done'),
+                    'STOP_FILE':str(stop_file),
+                    'WRITE_SAMPLE':'1' if write_sample else '0',
+                }
+                result=subprocess.run(['bash','-u','-c',patched+'\ntest_one'],cwd=root,env=env,capture_output=True,text=True)
+                self.assertEqual(result.returncode, xcode_rc, result.stderr)
+                self.assertTrue(stop_file.exists())
+                self.assertEqual((root/'watch-done').read_text().strip(), 'stopped')
+                self.assertEqual(
+                    (root/'watch-args').read_text().splitlines(),
+                    [
+                        str(root/'ci/.github/scripts/ios_hang_watch.py'),
+                        '--log', str(root/'evidence/test.log'),
+                        '--out', str(root/'evidence/hang'),
+                        '--stop-file', str(stop_file),
+                    ],
+                )
+                self.assertEqual((root/'evidence/hang').exists(), write_sample)
