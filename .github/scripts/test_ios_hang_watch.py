@@ -32,7 +32,7 @@ class HangWatchTests(unittest.TestCase):
         self.assertEqual(args.interval, 15.0)
         self.assertEqual(args.max_samples, 3)
         self.assertEqual(args.gap, 120.0)
-        self.assertEqual(args.process_pattern, "/RadioShake.app/RadioShake$")
+        self.assertEqual(args.process_pattern, "/RadioShake\\.app/RadioShake( |$)")
 
     def test_stall_triggers_sample(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -74,7 +74,7 @@ class HangWatchTests(unittest.TestCase):
             )
             self.assertEqual(rc, 0)
             self.assertEqual(len(calls), 2)
-            self.assertEqual(calls[0][0], ["pgrep", "-f", "/RadioShake.app/RadioShake$"])
+            self.assertEqual(calls[0][0], ["pgrep", "-f", "/RadioShake\\.app/RadioShake( |$)"])
             self.assertEqual(calls[1][0], ["sample", "4242", "5", "-file", str(out / "sample-1-4242.txt")])
             self.assertEqual(calls[1][1], 60)
 
@@ -295,7 +295,7 @@ class HangWatchTests(unittest.TestCase):
         def runner(argv, timeout):
             return SimpleNamespace(returncode=0, stdout="100\n200\nnot-a-pid\n")
 
-        pids, rc = w.find_pids("/RadioShake.app/RadioShake$", runner=runner, self_pid=100)
+        pids, rc = w.find_pids("/RadioShake\\.app/RadioShake( |$)", runner=runner, self_pid=100)
         self.assertEqual(rc, 0)
         self.assertEqual(pids, [200])
 
