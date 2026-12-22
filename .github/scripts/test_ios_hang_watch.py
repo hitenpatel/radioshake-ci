@@ -363,3 +363,32 @@ class TermSignalTest(unittest.TestCase):
             except ProcessLookupError:
                 alive = False
             self.assertFalse(alive)
+
+
+class StartAtEndTest(unittest.TestCase):
+    def test_start_at_end_ignores_old_trigger_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "test.log"
+            out = root / "hang"
+            stop = root / "stop"
+            log.write_text("Timed out while evaluating UI query\n")
+            calls = []
+
+            def runner(argv, timeout):
+                calls.append(list(argv))
+                return SimpleNamespace(returncode=0, stdout="555\n")
+
+            clock = [0.0]
+
+            def sleep(dt):
+                clock[0] += dt
+                with log.open("a") as fh:
+                    fh.write("progress\n")
+                if clock[0] >= 60:
+                    stop.touch()
+
+            w.watch_loop(log_path=log, out_dir=out, stop_file=stop, stall=240.0, interval=15.0, clock=lambda: clock[0],
+                         sleep=sleep, runner=runner, self_pid=1, start_at_end=True)
+            self.assertEqual(calls, [])
+            self.assertFalse((out / "events.jsonl").exists())

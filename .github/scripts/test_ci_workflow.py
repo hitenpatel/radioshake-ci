@@ -377,6 +377,19 @@ class A11yAuditWorkflowTests(unittest.TestCase):
         self.assertEqual(inp["matrix"]["options"], ["gate", "full", "ipad"])
         self.assertEqual(inp["matrix"]["default"], "gate")
 
+    def test_each_audit_class_runs_under_the_hang_watch(self):
+        run = self.asteps["Run accessibility audit passes"]["run"]
+        start = run.index("ios_hang_watch.py")
+        test = run.index("xcodebuild test-without-building")
+        stop = run.index("touch /tmp/ios-hang-watch.stop")
+        self.assertLess(start, test)
+        self.assertLess(test, stop)
+        self.assertIn("--start-at-end", run)
+        self.assertIn('/Devices/$UDID/', run)
+        self.assertIn('kill -KILL "$WATCH_PID"', run)
+        # The deadline check still reads xcodebuild's own exit code.
+        self.assertLess(run.index("RC=${PIPESTATUS[0]}"), stop)
+
     def test_concurrency_keyed_on_the_resolved_ref_without_cancelling(self):
         c = self.wf["concurrency"]
         self.assertTrue(c["group"].startswith("ios-a11y-audit-"))

@@ -172,9 +172,16 @@ def watch_loop(
     sleep: Callable[[float], None] = time.sleep,
     runner: Callable = default_runner,
     self_pid: Optional[int] = None,
+    start_at_end: bool = False,
 ) -> int:
     """Poll log_path until stop_file exists, sampling on stall or hang patterns."""
     offset = 0
+    if start_at_end:
+        # A log shared by several runs: only text written after the watcher starts counts.
+        try:
+            offset = log_path.stat().st_size
+        except OSError:
+            offset = 0
     last_growth_time = clock()
     last_sample_time: Optional[float] = None
     samples_taken = 0
@@ -234,6 +241,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--max-samples", type=int, default=DEFAULT_MAX_SAMPLES)
     parser.add_argument("--gap", type=float, default=DEFAULT_GAP_SECONDS)
     parser.add_argument("--process-pattern", default=DEFAULT_PROCESS_PATTERN)
+    parser.add_argument("--start-at-end", action="store_true", help="Ignore text already in the log at start.")
     return parser.parse_args(argv)
 
 
@@ -254,6 +262,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_samples=args.max_samples,
         gap=args.gap,
         process_pattern=args.process_pattern,
+        start_at_end=args.start_at_end,
     )
 
 
