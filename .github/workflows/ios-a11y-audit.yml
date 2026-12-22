@@ -464,7 +464,7 @@ jobs:
             RC=${PIPESTATUS[0]}
             touch /tmp/ios-hang-watch.stop
             for _ in $(seq 1 90); do kill -0 "$WATCH_PID" 2>/dev/null || break; sleep 1; done
-            kill "$WATCH_PID" 2>/dev/null; sleep 2; kill -KILL "$WATCH_PID" 2>/dev/null; wait "$WATCH_PID" 2>/dev/null
+            if kill "$WATCH_PID" 2>/dev/null; then sleep 2; kill -KILL "$WATCH_PID" 2>/dev/null; fi; wait "$WATCH_PID" 2>/dev/null
             set -e
             if [ "$RC" -eq 142 ]; then
               echo "A11Y-CLASS-DEADLINE ${ARG#-only-testing:}" | tee -a /tmp/ios-logs/xctest.log
