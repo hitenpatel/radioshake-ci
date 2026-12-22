@@ -308,7 +308,19 @@ jobs:
           printf 'podcastIndex.apiKey=%s\n' "$PODCAST_INDEX_API_KEY" >> local.properties
           printf 'podcastIndex.apiSecret=%s\n' "$PODCAST_INDEX_API_SECRET" >> local.properties
           # assembleDebugAndroidTest implies assembleDebug; both tasks run in one invocation.
-          ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest
+          # RAD-246: a transient SQLDelight marker lookup can fail before any task runs.
+          # Keep all other failures immediate, and preserve the second build's exit code.
+          set -eo pipefail
+          log=$(mktemp)
+          trap 'rm -f "$log"' EXIT
+          build_apks() { ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest; }
+          build_apks 2>&1 | tee "$log" || {
+            status=$?
+            grep -Fq "could not resolve plugin artifact 'app.cash.sqldelight:app.cash.sqldelight.gradle.plugin:" "$log" || exit "$status"
+            echo "::warning::SQLDelight plugin resolution failed. Retrying once in 15 seconds."
+            sleep 15
+            build_apks
+          }
           echo "apk_path=app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_OUTPUT"
           echo "test_apk_path=app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk" >> "$GITHUB_OUTPUT"
 
