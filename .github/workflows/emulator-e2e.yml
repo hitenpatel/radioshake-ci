@@ -382,7 +382,10 @@ jobs:
           target: google_apis
           profile: pixel_6
           disable-animations: true
-          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -no-boot-anim -camera-back none
+          # The pinned runner starts the emulator via sh -c. Capture both streams
+          # from boot. Keep the live output on stderr for the action's invalid
+          # parameter listener and save a copy outside the source checkout.
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -no-boot-anim -camera-back none 2>&1 | tee emulator-console.log >&2
           # The emulator runner executes each YAML line as a separate /usr/bin/sh -c
           # invocation, so a plain 'cd src' would not persist. Use a single-line script
           # that chains all commands in one shell process.
@@ -392,6 +395,18 @@ jobs:
             TIER_EXIT=$?;
             echo "tier_exit=$TIER_EXIT" >> "$GITHUB_OUTPUT";
             exit "$TIER_EXIT"
+
+      - name: Preserve emulator diagnostics
+        if: always() && steps.run-tier.outcome != 'skipped'
+        run: |
+          # Keep the end of the console even if boot or the tier script failed.
+          # Do not collect guest logcat, environment variables or SDK credentials.
+          if [ -f emulator-console.log ] && [ ! -L emulator-console.log ]; then
+            mkdir -p src/maestro-results
+            tail -c 2097152 emulator-console.log > src/maestro-results/emulator-console.log
+          else
+            echo "::warning::Emulator console unavailable"
+          fi
 
       # ── APK handoff to Forgejo generic package registry (scheduled only) ──
       # Uploads both the debug APK and the androidTest APK (for device-only

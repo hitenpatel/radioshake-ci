@@ -55,5 +55,37 @@ exit 7
         self.build("compilation", 1, 7)
 
 
+class EmulatorDiagnostics(unittest.TestCase):
+    def test_capture_runner_console_without_an_emulator(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake = root / "emulator"
+            fake.write_text("#!/bin/sh\necho started; echo crashed >&2\n")
+            fake.chmod(0o755)
+            options = STEPS["run-tier"]["with"]["emulator-options"]
+            # The pinned action passes these options to sh -c and backgrounds the process.
+            live = subprocess.run(["sh", "-c", f"./emulator {options} & wait"], cwd=root, check=True,
+                                  capture_output=True, text=True)
+            self.assertIn("crashed", live.stderr)
+            step = STEPS["Preserve emulator diagnostics"]
+            self.assertIn("always()", step["if"])
+            subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], cwd=root, check=True)
+            console = root / "src/maestro-results/emulator-console.log"
+            self.assertEqual(console.read_text().splitlines(), ["started", "crashed"])
+            source = root / "emulator-console.log"
+            source.write_bytes(b"x" * 2097152 + b"end")
+            subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], cwd=root, check=True)
+            self.assertEqual(console.stat().st_size, 2097152)
+            self.assertTrue(console.read_bytes().endswith(b"end"))
+            source.unlink()
+            console.unlink()
+            source.symlink_to(fake)
+            subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], cwd=root, check=True)
+            self.assertFalse(console.exists())
+            upload = STEPS["Upload results artifact"]
+            self.assertIn("always()", upload["if"])
+            self.assertIn("src/maestro-results/**", upload["with"]["path"])
+
+
 if __name__ == "__main__":
     unittest.main()
