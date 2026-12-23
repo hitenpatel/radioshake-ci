@@ -103,6 +103,21 @@ class DiagnosticTests(unittest.TestCase):
         mismatch = log.replace('Executed 1 tests', 'Executed 2 tests')
         self.assertNotEqual(d.summarize_execution(SELECTOR,0,mismatch,True)['outcome'], 'passed')
 
+    def test_multiple_issues_from_one_failed_ui_test_count_as_one_case(self):
+        selector = 'RadioShakeUITests/ExampleTests/testOne'
+        issue = 'Fixture.swift:12: error: -[RadioShakeUITests.ExampleTests testOne] : snapshot failed\n'
+        log = (issue + issue.replace('Fixture.swift', 'Cleanup.swift')
+               + case(module='RadioShakeUITests', result='failed')
+               + suite(result='failed', failures=2).replace('1 tests,', '1 test,'))
+        result = d.summarize_execution(selector, 65, log, True)
+        self.assertEqual((result['outcome'], result['failed']), ('failed', 1))
+        for broken in (log.replace(issue, ''), log.replace('testOne', 'testTwo', 1),
+                       log.replace('2 failures', '3 failures'), log.replace('1 test,', '2 tests,'),
+                       log.replace("'ExampleTests' failed", "'ExampleTests' passed")):
+            self.assertEqual(d.summarize_execution(selector, 65, broken, True)['outcome'], 'incomplete')
+        self.assertEqual(d.summarize_execution(selector, 0, log, True)['outcome'], 'incomplete')
+        self.assertEqual(d.summarize_execution(selector, 65, log, False)['outcome'], 'incomplete')
+
     def test_native_skipped_summary_matches_terminal_counts(self):
         summary = "\t Executed 2 tests, with 1 test skipped and 0 failures (0 unexpected) in 0.001 (0.002) seconds\n"
         suite_line = "Test Suite 'ExampleTests' passed at 2026-11-07 07:54:30.810.\n"
