@@ -110,6 +110,24 @@ class CaptureAuditTests(unittest.TestCase):
         self.profile['slots'][0] = (2, 'struct', '0' * 64)
         self.assertEqual(self.run_audit()['reason'], 'SOURCE_SLOT_INVALID')
 
+    def test_all_three_binaries_and_native_canary_require_the_selected_architecture(self):
+        with mock.patch.dict(os.environ, CAPTURE_PROBE_SIM_ARCH="x86_64"):
+            self.assertEqual(self.run_audit()["reason"], "BINARY_HEADER_INVALID")
+            for path in (self.debug / "RadioShake", self.debug / "RadioShake.debug.dylib", self.release / "RadioShake"):
+                data = path.read_bytes()
+                path.write_bytes(data[:4] + struct.pack("<I", 0x01000007) + data[8:])
+                if path.parent == self.debug:
+                    self.assertEqual(self.run_audit()["reason"], "BINARY_HEADER_INVALID")
+            result = self.run_audit()
+            self.assertEqual(result["status"], "PASS")
+            control = audit._canary(self.root, self.head, 'b' * 64, 'c' * 40,
+                                    self.debug, self.release, result, 'd' * 64, self.profile)
+            self.assertEqual(control["status"], "PASS")
+            self.assertEqual(control["observed_reason"], "RELEASE_PRESENT_M01")
+        for arch in ("arm64", "unknown", ""):
+            with self.subTest(arch=arch), mock.patch.dict(os.environ, CAPTURE_PROBE_SIM_ARCH=arch):
+                self.assertEqual(self.run_audit()["reason"], "BINARY_HEADER_INVALID")
+
     def test_invalid_binaries_fail_closed(self):
         p = self.release / 'RadioShake'
         for data in (b'', b'bad', bytes(32), struct.pack('<IIIIIIII', 0xfeedfacf, 7, 0, 2, 0, 0, 0, 0), struct.pack('<IIIIIIII', 0xfeedfacf, 0x0100000c, 0, 6, 0, 0, 0, 0)):

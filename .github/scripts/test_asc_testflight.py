@@ -403,6 +403,11 @@ class GateTests(unittest.TestCase):
             compare or {"status": "ahead"},
             [{"name": "validate", "conclusion": "success"}] if jobs is None else jobs, log, "o/r", SHA_A)
 
+    def test_intel_partial_validation_cannot_authorise_release(self):
+        jobs = [{"name": name, "conclusion": "success"} for name in
+                ("resolve", "validate-intel-partial", "ui-shard-2", "ipad-ui")]
+        self.assertTrue(self.validate(f"Cloned main at {SHA_A}\n", jobs=jobs))
+
     def test_diagnosticWorkflowCannotValidateEvenWithForgedSuccessfulValidateJob(self):
         log = f"{TS}Cloned main at {SHA_A}\n"
         self.assertEqual(self.validate(log), [])

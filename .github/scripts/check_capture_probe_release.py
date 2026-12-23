@@ -138,7 +138,8 @@ def scan(path, kind, markers):
         if len(header) != 32:
             fail('BINARY_HEADER_INVALID')
         magic, cpu, _, filetype = struct.unpack('<IIII', header[:16])
-        if (magic, cpu, filetype) != (0xfeedfacf, 0x0100000c, kind):
+        expected_cpu = {'arm64': 0x0100000c, 'x86_64': 0x01000007}.get(os.environ.get('CAPTURE_PROBE_SIM_ARCH', 'arm64'))
+        if (magic, cpu, filetype) != (0xfeedfacf, expected_cpu, kind):
             fail('BINARY_HEADER_INVALID')
         stream.seek(0)
         tail = b''

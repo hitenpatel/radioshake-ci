@@ -1,6 +1,6 @@
 # iOS shared framework validation — TASK-7
 #
-# Runs on macOS ARM64 (Apple Silicon) to validate the Kotlin/Native iOS
+# Runs on macOS (Apple Silicon by default) to validate the Kotlin/Native iOS
 # framework targets. This workflow lives in the hitenpatel/radioshake-ci
 # shell repo alongside emulator-e2e.yml. It clones the private Forgejo
 # source at runtime and never persists it on GitHub.
@@ -17,8 +17,9 @@
 # 5. iOS simulator common/debug tests + release logging policy tests
 # 6. Full JVM/Android/Wear regression suite (on Linux, job jvm-regression)
 #
-# Jobs (the TestFlight gate reads the single job named `validate` and the run
-# conclusion, so the others only add checks and can only turn the run red):
+# The TestFlight gate requires the exact job name `validate`. A partial
+# Intel run must never expose that name or post the combined status.
+# Jobs in a full validation run
 # - resolve:     pins one commit so every job below validates the same SHA
 # - validate:    everything above except the regression suite, plus the unit tests
 # - jvm-regression: the JVM/Android/Wear regression suite, on Linux
@@ -37,6 +38,10 @@ on:
       sha:
         description: 'Expected HEAD SHA (leave empty to skip check)'
         default: ''
+      intel_missing:
+        description: 'Partial Intel rerun for iosX64 refs, validate plus iPad and UI shard 2 only. No combined status.'
+        type: boolean
+        default: false
       privacy_explain:
         description: 'TASK-14: print the functions that call each required-reason C API'
         type: boolean
@@ -54,6 +59,10 @@ env:
   # red run instead of a silent toolchain change.
   XCODE_APP: /Applications/Xcode_26.6.app
   SIM_OS: '26.5'
+  SIM_ARCH: ${{ inputs.intel_missing && 'x86_64' || 'arm64' }}
+  SIM_EXCLUDE: ${{ inputs.intel_missing && 'arm64' || 'x86_64' }}
+  SIM_TARGET: ${{ inputs.intel_missing && 'iosX64' || 'iosSimulatorArm64' }}
+  SIM_SUFFIX: ${{ inputs.intel_missing && 'IosX64' || 'IosSimulatorArm64' }}
   # Deny-list: source-owned symbols that must NOT appear in the framework header
   HEADER_DENY: 'RadioBrowserApiService|ShazamApiService|StationDto|DatabaseDriverFactory|FavouriteRepository|StationRepository|SongLogRepository'
   # Allow-list: intended Swift-facing symbols that MUST appear
@@ -108,10 +117,11 @@ jobs:
           echo "Pinned commit for all jobs: ${SHA:-<branch tip per job>}"
 
   validate:
+    name: ${{ inputs.intel_missing && 'validate-intel-partial' || 'validate' }}
     # TASK-141 AC #3: pin the runner image explicitly so Xcode / SDK / arch
-    # cannot silently drift. macos-26 = Apple Silicon (arm64) image.
+    # cannot silently drift. Only explicit manual partial runs use Intel.
     needs: resolve
-    runs-on: macos-26
+    runs-on: ${{ inputs.intel_missing && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 180
     env:
       # Single source of truth for what gets uploaded: the secret scan and
@@ -344,8 +354,8 @@ jobs:
         run: |
           set -euo pipefail
           ARCH=$(uname -m)
-          if [ "$ARCH" != "arm64" ]; then
-            echo "::error::Expected arm64, got $ARCH"
+          if [ "$ARCH" != "$SIM_ARCH" ]; then
+            echo "::error::Expected $SIM_ARCH, got $ARCH"
             exit 1
           fi
 
@@ -391,15 +401,19 @@ jobs:
         working-directory: src
         run: |
           set -euo pipefail
-          ./gradlew :shared:tasks --all > /tmp/task7-shared-tasks-macos.txt
+          if [ "$SIM_TARGET" = iosX64 ]; then
+            python3 -I ../ci/.github/scripts/ios_intel_policy.py --list-tasks > /tmp/task7-shared-tasks-macos.txt
+          else
+            ./gradlew :shared:tasks --all > /tmp/task7-shared-tasks-macos.txt
+          fi
 
           for task in \
-            iosSimulatorArm64Test \
-            linkDebugFrameworkIosSimulatorArm64 \
-            linkReleaseFrameworkIosSimulatorArm64 \
+            ${SIM_TARGET}Test \
+            linkDebugFramework${SIM_SUFFIX} \
+            linkReleaseFramework${SIM_SUFFIX} \
             linkDebugFrameworkIosArm64 \
             linkReleaseFrameworkIosArm64 \
-            iosSimulatorArm64ReleasePolicyTest; do
+            ${SIM_TARGET}ReleasePolicyTest; do
             if grep -q "$task" /tmp/task7-shared-tasks-macos.txt; then
               echo "✓ $task"
             else
@@ -413,8 +427,8 @@ jobs:
         working-directory: src
         run: |
           ./gradlew --no-daemon \
-            :shared:linkDebugFrameworkIosSimulatorArm64 \
-            :shared:linkReleaseFrameworkIosSimulatorArm64 \
+            :shared:linkDebugFramework${SIM_SUFFIX} \
+            :shared:linkReleaseFramework${SIM_SUFFIX} \
             :shared:linkDebugFrameworkIosArm64 \
             :shared:linkReleaseFrameworkIosArm64
 
@@ -450,7 +464,7 @@ jobs:
         run: |
           set -euo pipefail
           # Use the simulator debug header for inspection
-          HEADER=$(find shared/build/bin -path '*iosSimulatorArm64/debugFramework/RadioShakeShared.framework/Headers/*.h' -type f | head -1)
+          HEADER=$(find shared/build/bin -path "*/${SIM_TARGET}/debugFramework/RadioShakeShared.framework/Headers/*.h" -type f | head -1)
           echo "Inspecting header: $HEADER"
 
           echo ""
@@ -529,14 +543,14 @@ jobs:
           SWIFT
 
           SDK_PATH=$(xcrun --sdk iphonesimulator --show-sdk-path)
-          FRAMEWORK_PATH="shared/build/bin/iosSimulatorArm64/debugFramework"
+          FRAMEWORK_PATH="shared/build/bin/${SIM_TARGET}/debugFramework"
 
           echo "SDK: $SDK_PATH"
           echo "Framework: $FRAMEWORK_PATH"
 
           xcrun swiftc -typecheck /tmp/Task7FacadeSmoke.swift \
             -sdk "$SDK_PATH" \
-            -target arm64-apple-ios17.0-simulator \
+            -target "${SIM_ARCH}-apple-ios17.0-simulator" \
             -F "$FRAMEWORK_PATH" \
             -framework RadioShakeShared
 
@@ -545,11 +559,18 @@ jobs:
       # ── iOS simulator tests ─────────────────────────────────────────
       - name: Run iOS simulator debug tests
         working-directory: src
-        run: ./gradlew --no-daemon :shared:iosSimulatorArm64Test
+        run: ./gradlew --no-daemon :shared:${SIM_TARGET}Test
 
       - name: Run iOS simulator release logging policy tests
         working-directory: src
-        run: ./gradlew --no-daemon :shared:iosSimulatorArm64ReleasePolicyTest
+        run: |
+          set -euo pipefail
+          if [ "$SIM_TARGET" = iosX64 ]; then
+            python3 -I ../ci/.github/scripts/ios_intel_policy.py
+            git diff --exit-code --quiet -- shared/build.gradle.kts
+          else
+            ./gradlew --no-daemon :shared:iosSimulatorArm64ReleasePolicyTest
+          fi
 
       # ── iOS app build + XCTest ──────────────────────────────────────
       - name: Install XcodeGen (pinned)
@@ -653,22 +674,19 @@ jobs:
           set -euo pipefail
           APP="/tmp/derived-data/Build/Products/Debug-iphonesimulator/RadioShake.app"
           test -d "$APP" || { echo "::error::app not found at $APP"; exit 1; }
-          OUT=$(codesign -dv "$APP" 2>&1 || true)
+          rc=0
+          OUT=$(codesign -dv "$APP" 2>&1) || rc=$?
           echo "$OUT"
-          # Xcode 26 on Apple Silicon simulator adds an adhoc/linker-signed
-          # signature to every binary — this counts as unsigned for our
-          # purposes. The real invariant AC #5 protects is: no developer
-          # team identifier + no distribution signature.
-          if echo "$OUT" | grep -q "TeamIdentifier=not set" \
-             && ! echo "$OUT" | grep -q "^Authority="; then
-            if echo "$OUT" | grep -qE "code object is not signed|Signature=adhoc"; then
-              echo "OK — no team, no distribution signature"
-            else
-              echo "::error::signature is neither absent nor adhoc"
-              exit 1
-            fi
+          # Intel's linker may leave the app entirely unsigned. Accept only
+          # the exact unsigned diagnostic, never a general codesign failure.
+          if [ "$SIM_ARCH" = x86_64 ] && [ "$rc" = 1 ] && [ "$OUT" = "$APP: code object is not signed at all" ]; then
+            echo "OK, unsigned Intel simulator app"
+          elif [ "$rc" = 0 ] && echo "$OUT" | grep -qx "TeamIdentifier=not set" \
+               && echo "$OUT" | grep -qx "Signature=adhoc" \
+               && ! echo "$OUT" | grep -q "^Authority="; then
+            echo "OK, ad hoc simulator signature without a team"
           else
-            echo "::error::app carries a team identifier or authority (distribution signature)"
+            echo "::error::expected an unsigned Intel app or a teamless ad hoc simulator signature"
             exit 1
           fi
 
@@ -777,9 +795,9 @@ jobs:
             -destination "platform=iOS Simulator,OS=${SIM_OS},name=iPhone 17" \
             -derivedDataPath /tmp/derived-data-release \
             -resultBundlePath /tmp/ios-app-build-release.xcresult \
-            ARCHS=arm64 \
+            ARCHS="$SIM_ARCH" \
             ONLY_ACTIVE_ARCH=YES \
-            EXCLUDED_ARCHS=x86_64 \
+            EXCLUDED_ARCHS="$SIM_EXCLUDE" \
             CODE_SIGNING_ALLOWED=NO 2>&1 | tee /tmp/ios-logs/release-build.log
           RELEASE_APP="/tmp/derived-data-release/Build/Products/Release-iphonesimulator/RadioShake.app"
           test -d "$RELEASE_APP" || { echo "::error::release app not found"; exit 1; }
@@ -862,6 +880,7 @@ jobs:
 
       - name: Audit capture probe in Release binary
         env:
+          CAPTURE_PROBE_SIM_ARCH: ${{ env.SIM_ARCH }}
           REQUESTED_REF: ${{ inputs.ref || github.event.client_payload.ref || 'feat/task-7-ios-shared-framework' }}
           SOURCE_SHA: ${{ steps.clone.outputs.head_sha }}
           CI_SHA: ${{ github.sha }}
@@ -1191,6 +1210,7 @@ jobs:
   # JVM, Android and Wear regression tests. They need no Mac, so they run on Linux and keep 13
   # minutes off `validate`. Only the clone step holds a token; nothing is uploaded.
   jvm-regression:
+    if: ${{ !inputs.intel_missing }}
     needs: resolve
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -1306,12 +1326,12 @@ jobs:
   ui-shard:
     name: ui-shard-${{ matrix.shard }}
     needs: resolve
-    runs-on: macos-26
+    runs-on: ${{ inputs.intel_missing && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 180  # 2026-11-11: the UI suite outgrew 120 on contended runners
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2]
+        shard: ${{ fromJSON(inputs.intel_missing && '[2]' || '[0,1,2]') }}
     env:
       # The secret scan and the upload step both read this list.
       EVIDENCE_PATHS: |
@@ -1407,8 +1427,8 @@ jobs:
         run: |
           set -euo pipefail
           ARCH=$(uname -m)
-          if [ "$ARCH" != "arm64" ]; then
-            echo "::error::Expected arm64, got $ARCH"
+          if [ "$ARCH" != "$SIM_ARCH" ]; then
+            echo "::error::Expected $SIM_ARCH, got $ARCH"
             exit 1
           fi
 
@@ -1725,7 +1745,7 @@ jobs:
   # ends green with no work. The iPad classes are excluded from the shard split (shard_ui_tests.py).
   ipad-ui:
     needs: resolve
-    runs-on: macos-26
+    runs-on: ${{ inputs.intel_missing && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 120
     env:
       # The secret scan and the upload step both read this list.
@@ -1843,8 +1863,8 @@ jobs:
         run: |
           set -euo pipefail
           ARCH=$(uname -m)
-          if [ "$ARCH" != "arm64" ]; then
-            echo "::error::Expected arm64, got $ARCH"
+          if [ "$ARCH" != "$SIM_ARCH" ]; then
+            echo "::error::Expected $SIM_ARCH, got $ARCH"
             exit 1
           fi
 
@@ -2208,7 +2228,7 @@ jobs:
   # artifact-upload failure could never influence the posted state.
   report-status:
     needs: [validate, jvm-regression, ui-shard, ipad-ui]
-    if: always()
+    if: always() && !inputs.intel_missing
     runs-on: ubuntu-latest
     permissions:
       contents: read

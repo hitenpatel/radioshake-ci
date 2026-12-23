@@ -44,11 +44,31 @@ class WorkflowTests(unittest.TestCase):
     def steps(job):
         return {s["name"]: s for s in job["steps"] if "name" in s}
 
-    def test_exactly_one_job_named_validate(self):
-        names = [j.get("name", key) for key, j in self.jobs.items()]
-        self.assertEqual(names.count("validate"), 1)
-        self.assertIn("validate", self.jobs)
-        self.assertNotIn("name", self.jobs["validate"])  # name == job id; matrix names are expressions elsewhere
+    def test_only_a_complete_run_can_have_a_job_named_validate(self):
+        self.assertEqual(self.jobs["validate"]["name"],
+                         "${{ inputs.intel_missing && 'validate-intel-partial' || 'validate' }}")
+        for key, job in self.jobs.items():
+            if key != "validate":
+                self.assertNotEqual(job.get("name", key), "validate")
+        capture = self.steps(self.jobs["validate"])["Audit capture probe in Release binary"]
+        self.assertEqual(capture["env"]["CAPTURE_PROBE_SIM_ARCH"], "${{ env.SIM_ARCH }}")
+
+    def test_simulator_signature_accepts_only_unsigned_intel_or_teamless_adhoc(self):
+        command = self.steps(self.jobs["validate"])["Verify app has no distribution signature"]["run"]
+        with tempfile.TemporaryDirectory() as root:
+            command = re.sub(r'(?m)^APP=.*$', 'APP="' + root + '"', command)
+            command = 'codesign() { echo "$MOCK_OUTPUT"; return "$MOCK_CODE"; }\n' + command
+            unsigned = root + ": code object is not signed at all"
+            adhoc = "Signature=adhoc\nTeamIdentifier=not set"
+            for arch in ("x86_64", "arm64"):
+                for out, code, ok in ((unsigned, 1, arch == "x86_64"), (unsigned, 0, False),
+                                      (unsigned + "\nAuthority=Team", 1, False), ("unknown", 1, False),
+                                      (adhoc, 0, True), (adhoc, 1, False), (adhoc + "\nAuthority=Team", 0, False),
+                                      ("TeamIdentifier=Team\nSignature=adhoc", 0, False)):
+                    with self.subTest(out=out, code=code, arch=arch):
+                        proc = subprocess.run(["bash", "-c", command], capture_output=True, env={
+                            **os.environ, "SIM_ARCH": arch, "MOCK_OUTPUT": out, "MOCK_CODE": str(code)})
+                        self.assertEqual(proc.returncode == 0, ok)
 
     def test_validate_keeps_clone_first_and_release_checks(self):
         steps = self.jobs["validate"]["steps"]
@@ -94,13 +114,15 @@ class WorkflowTests(unittest.TestCase):
         n = int(self.wf["env"]["UI_SHARDS"])
         caps = self.wf["env"]["UI_SHARD_CAPACITIES"].split(",")
         self.assertEqual(len(caps), n)
-        self.assertEqual(self.jobs["ui-shard"]["strategy"]["matrix"]["shard"], list(range(n)))
+        indices = json.dumps(list(range(n)), separators=(",", ":"))
+        self.assertEqual(self.jobs["ui-shard"]["strategy"]["matrix"]["shard"],
+                         "${{ fromJSON(inputs.intel_missing && '[2]' || '" + indices + "') }}")
         self.assertFalse(self.jobs["ui-shard"]["strategy"]["fail-fast"])
 
     def test_report_status_needs_every_test_job_and_requires_all_success(self):
         rs = self.jobs["report-status"]
         self.assertEqual(sorted(rs["needs"]), ["ipad-ui", "jvm-regression", "ui-shard", "validate"])
-        self.assertEqual(rs["if"], "always()")
+        self.assertEqual(rs["if"], "always() && !inputs.intel_missing")
         run = self.steps(rs)["Post status to Forgejo"]["run"]
         self.assertIn('[ "$VALIDATE_RESULT" = "success" ] && [ "$SHARDS_RESULT" = "success" ] && [ "$IPAD_RESULT" = "success" ] && [ "$JVM_RESULT" = "success" ]', run)
         self.assertEqual(self.steps(rs)["Post status to Forgejo"]["env"]["IPAD_RESULT"], "${{ needs.ipad-ui.result }}")
@@ -144,10 +166,29 @@ class WorkflowTests(unittest.TestCase):
             if re.search(r"xcodebuild test\b", run):
                 self.assertEqual(name, VALIDATE_UNIT_STEP)
 
+    def test_intel_is_a_manual_partial_run_only(self):
+        option = self.wf.get("on", self.wf.get(True))["workflow_dispatch"]["inputs"]["intel_missing"]
+        self.assertEqual(option["type"], "boolean")
+        self.assertIs(option["default"], False)
+        self.assertEqual(self.jobs["jvm-regression"]["if"], "${{ !inputs.intel_missing }}")
+        for name in ("ui-shard", "validate", "ipad-ui"):
+            job = self.jobs[name]
+            self.assertEqual(job["runs-on"], "${{ inputs.intel_missing && 'macos-26-intel' || 'macos-26' }}")
+            self.assertIn('if [ "$ARCH" != "$SIM_ARCH" ]', self.steps(job)["macOS preflight"]["run"])
+        for name, intel, arm in (("SIM_ARCH", "x86_64", "arm64"), ("SIM_TARGET", "iosX64", "iosSimulatorArm64"),
+                                 ("SIM_SUFFIX", "IosX64", "IosSimulatorArm64"), ("SIM_EXCLUDE", "arm64", "x86_64")):
+            self.assertEqual(self.wf["env"][name], "${{ inputs.intel_missing && '" + intel + "' || '" + arm + "' }}")
+        commands = "\n".join(s.get("run", "") for s in self.jobs["validate"]["steps"])
+        for part in ('linkDebugFramework${SIM_SUFFIX}', 'linkReleaseFramework${SIM_SUFFIX}',
+                     ':shared:${SIM_TARGET}Test', 'ios_intel_policy.py --list-tasks', '${SIM_TARGET}ReleasePolicyTest',
+                     'iosSimulatorArm64ReleasePolicyTest', 'ios_intel_policy.py\n',
+                     '-target "${SIM_ARCH}-apple-ios17.0-simulator"', 'ARCHS="$SIM_ARCH"', 'EXCLUDED_ARCHS="$SIM_EXCLUDE"'):
+            self.assertIn(part, commands)
+
     def test_mac_jobs_fit_the_account_limit_of_five(self):
-        macs = sum(len(j.get("strategy", {}).get("matrix", {}).get("shard", [0]))
-                   for j in self.jobs.values() if j["runs-on"].startswith("macos"))
-        self.assertLessEqual(macs, 5)
+        macs = [name for name, job in self.jobs.items() if "macos-" in job["runs-on"]]
+        self.assertCountEqual(macs, ["validate", "ui-shard", "ipad-ui"])
+        self.assertLessEqual(len(macs) - 1 + int(self.wf["env"]["UI_SHARDS"]), 5)
 
     def test_regression_suite_runs_on_linux_only_and_holds_no_token_after_the_clone(self):
         job = self.jobs["jvm-regression"]
