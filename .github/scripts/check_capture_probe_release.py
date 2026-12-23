@@ -32,10 +32,12 @@ PROFILE = {
 }
 CHUNK = 1024 * 1024
 # Phase 5e (RadioShake feat/ios-phase5e, 2026-11-13): 8 reviewed lines (the data saver's dataSaverActive hook and two
-# guards, no probe identifiers) shift the func slot from 607 to 612. Both sources are accepted until 5e reaches main.
+# guards, no probe identifiers) shift the func slot from 607 to 612.
 PROFILE_5E = dict(PROFILE, source_sha256='14f5e730eb7c935604a8ffebd757819b2d2b6bc407d66fd97ec30fd971eda90d',
                   slots=PROFILE['slots'][:7] + [(612, 'func', PROFILE['slots'][7][2])])
-PROFILES = (PROFILE, PROFILE_5E)
+# RAD-92 (2d454043c) passes behindLive to the HLS sampler. No probe or slot changed.
+PROFILE_HLS = dict(PROFILE_5E, source_sha256='663a346737772011a7a07e44e583e9edc14cd97e1ec5d20d6b3ca0bd1ab9eac8')
+PROFILES = (PROFILE, PROFILE_5E, PROFILE_HLS)
 
 
 def profile_for(source_root):

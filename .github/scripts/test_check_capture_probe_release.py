@@ -504,7 +504,7 @@ if __name__ == '__main__':
 
 @unittest.skipIf(audit is None, 'checker missing')
 class ProfileSelectionTests(unittest.TestCase):
-    """Phase 5e: two reviewed StreamAudioCapture.swift sources are accepted; anything else keeps the drift check."""
+    """Only reviewed StreamAudioCapture.swift sources may match a probe profile."""
 
     def root_with(self, data):
         # Resolved: macOS temp folders sit behind /var -> /private/var, and the checker refuses symlinked paths.
@@ -536,3 +536,9 @@ class ProfileSelectionTests(unittest.TestCase):
         self.assertEqual(audit.PROFILE_5E['slots'][:7], audit.PROFILE['slots'][:7])
         self.assertEqual(audit.PROFILE_5E['slots'][7], (612, 'func', audit.PROFILE['slots'][7][2]))
         self.assertNotEqual(audit.PROFILE_5E['source_sha256'], audit.PROFILE['source_sha256'])
+
+    def test_rad92_hls_sampler_keeps_the_5e_probe_inventory_and_slots(self):
+        reviewed = '663a346737772011a7a07e44e583e9edc14cd97e1ec5d20d6b3ca0bd1ab9eac8'
+        with mock.patch.object(audit, 'digest', return_value=reviewed):
+            selected = audit.profile_for(self.root_with(b'synthetic source'))
+        self.assertEqual(selected, dict(audit.PROFILE_5E, source_sha256=reviewed))
