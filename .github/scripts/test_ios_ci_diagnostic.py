@@ -60,7 +60,9 @@ class DiagnosticTest(unittest.TestCase):
                     (root/'manifest.json').write_text(json.dumps(manifest))
                     r=run(head_sha=new_sha,conclusion='failure' if failed else 'success')
                     valid=(type(value) is int and value==0) if result_present else value is None
-                    if valid: self.assertEqual(d.verify_manifest(root,req,r),int(failed))
+                    if valid:
+                        self.assertEqual(d.verify_manifest(root,req,r),int(failed))
+                        with self.assertRaises(d.DiagnosticError): d.verify_manifest(root,dict(req,intel=True),r)
                     else:
                         with self.assertRaises(d.DiagnosticError): d.verify_manifest(root,req,r)
                     if valid:
@@ -116,6 +118,15 @@ class DiagnosticTest(unittest.TestCase):
             (p/'tests.xcresult').mkdir()
             (p/'manifest.json').write_text(json.dumps(manifest))
             self.assertEqual(d.verify_manifest(p,REQ,run()),0)
+            for arch, opt_in in [('x86_64',False), ('arm64',True), ('x86_64','true'), ('arm64',None)]:
+                manifest['runtime']['arch']=arch
+                (p/'manifest.json').write_text(json.dumps(manifest))
+                with self.subTest(arch=arch,opt_in=opt_in), self.assertRaises(d.DiagnosticError):
+                    d.verify_manifest(p,dict(REQ,intel=opt_in),run())
+            manifest['runtime']['arch']='x86_64'
+            (p/'manifest.json').write_text(json.dumps(manifest))
+            self.assertEqual(d.verify_manifest(p,dict(REQ,intel=True),run()),0)
+            manifest['runtime']['arch']='arm64'
             manifest['runtime']['source_sha']='c'*40; (p/'manifest.json').write_text(json.dumps(manifest))
             with self.assertRaises(d.DiagnosticError): d.verify_manifest(p,REQ,run())
             manifest['runtime']['source_sha']=SHA; manifest['file_hashes']['test.log']='0'*64; (p/'manifest.json').write_text(json.dumps(manifest))
@@ -271,12 +282,18 @@ class FetchTest(unittest.TestCase):
             self.assertEqual(api.deleted,[d.API+'/actions/artifacts/5'])
 
     def test_new_export_failure_preserves_artifact_and_private_evidence(self):
+        for intel in (True, False):
+            with self.subTest(intel=intel): self.check_export(intel)
+
+    def check_export(self, intel):
         sha='b'*40; req=dict(REQ,workflow_sha=sha,selector='RadioShakeUITests/Example/testOne')
+        req['intel']=intel
         for native, export in (('passed',0),('passed',9),('failed',0),('failed',9)):
             with self.subTest(native=native,export=export), tempfile.TemporaryDirectory() as tmp:
                 failure=native=='failed'; rc=65 if failure else 0
                 entries={'test.log':b'private native', 'attachments-export.log':b'private exporter canary', 'attachments/manifest.json':b'private manifest', 'attachments/image.png':b'png bytes'}
                 manifest=dict(schema_version=1,inputs={k:req[k] for k in ('ref','sha','selector','request_id','device')},runtime=dict(source_sha=SHA,workflow_repository=d.REPO,workflow_path=d.WORKFLOW,workflow_commit=sha,run_id='123',run_attempt='1',job='diagnostic',configuration='Debug',optimization='native Debug -Onone',destination_udid='ABC',runtime='com.apple.CoreSimulator.SimRuntime.iOS-26-5',arch='arm64'),stages=dict(clone=0,toolchain=0,gradle=0,generate=0,simulator=0,test=rc,attachments=export),execution=dict(outcome=native,xcode_exit=rc,xcresult_present=True,passed=int(not failure),failed=int(failure),skipped=0),file_hashes={k:hashlib.sha256(v).hexdigest() for k,v in entries.items()})
+                if intel: manifest['runtime']['arch']='x86_64'
                 entries['manifest.json']=json.dumps(manifest).encode(); buf=io.BytesIO()
                 with tarfile.open(fileobj=buf,mode='w:gz') as t:
                     for directory in ('tests.xcresult','attachments'):
@@ -460,6 +477,10 @@ class FetchTest(unittest.TestCase):
             self.assertEqual(api.deleted,[])
 
     def test_run_saves_private_descriptor_before_single_dispatch(self):
+        self.check_dispatch([])
+        self.check_dispatch(['--intel'])
+
+    def check_dispatch(self, flags):
         class API:
             def __init__(self): self.requests=[]
             def json(self,method,url,data=None):
@@ -474,11 +495,16 @@ class FetchTest(unittest.TestCase):
             root=Path(tmp)
             def fake_process(args,**kwargs): return (SHA+'\trefs/heads/feature/test\n').encode()
             with patch.object(d,'ROOT',root), patch.object(d,'process',fake_process), patch.object(d,'token_from_config',return_value='secret-canary'), patch.object(d,'Transport',return_value=api), patch.object(d,'execute_fetch',return_value=0), contextlib.redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(d.main(['run','feature/test',SHA,'RadioShakeTests/Example']),0)
+                self.assertEqual(d.main(['run','feature/test',SHA,'RadioShakeTests/Example', *flags]),0)
             self.assertEqual(len(api.requests),1)
             payload=api.requests[0][2]
             descriptor=json.loads(next(root.glob('*/request.json')).read_text())
             self.assertEqual(api.requests[0][:2],('POST',d.API+'/actions/workflows/ios-diagnostic-tests.yml/dispatches'))
+            if flags:
+                self.assertIs(descriptor['intel'], True)
+                self.assertIs(payload['inputs'].pop('intel'), True)
+            else:
+                self.assertNotIn('intel',descriptor)
             self.assertEqual(payload,{'ref':'main','inputs':{'ref':'feature/test','sha':SHA,'selector':'RadioShakeTests/Example','request_id':descriptor['request_id'],'device':'iPhone 17'}})
             self.assertNotIn('secret-canary',output.getvalue())
 

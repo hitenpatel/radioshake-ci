@@ -15,6 +15,10 @@ on:
       request_id:
         type: string
         required: true
+      intel:
+        description: Use a standard Intel simulator runner
+        type: boolean
+        default: false
       device:
         type: choice
         required: false
@@ -39,7 +43,7 @@ env:
 jobs:
   diagnostic:
     name: diagnostic
-    runs-on: macos-26
+    runs-on: ${{ inputs.intel && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 90
     steps:
       - name: Check out trusted CI scripts

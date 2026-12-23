@@ -768,10 +768,8 @@ jobs:
                   "$PWD/shared/build/XCFrameworks/current/RadioShakeShared.xcframework"
           cd ios
           mkdir -p /tmp/derived-data-release /tmp/ios-logs
-          # ARCHS=arm64 + ONLY_ACTIVE_ARCH=YES restrict Release simulator build
-          # to arm64. Kotlin XCFramework only ships iosSimulatorArm64 (no
-          # x86_64 slice), so x86_64 linkage fails with "symbols not found".
-          # This is fine — Apple Silicon macOS is the only supported runner.
+          # Build just the host simulator architecture. Since RadioShake f73575ade
+          # the shared XCFramework includes both iosX64 and iosSimulatorArm64.
           xcodebuild build \
             -project RadioShake.xcodeproj \
             -scheme RadioShake \

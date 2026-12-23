@@ -127,6 +127,9 @@ def extract_tar(data, root):
 def verify_manifest(root, req, run):
     try:
         m=json.loads((root/'manifest.json').read_text()); rt=m['runtime']; ex=m['execution']; stages=m['stages']
+        intel = req.get('intel', False)
+        if type(intel) is not bool or rt.get('arch') != ('x86_64' if intel else 'arm64'):
+            raise DiagnosticError()
         expected={k:req[k] for k in ('ref','sha','selector','request_id','device')}
         fields=dict(source_sha=req['sha'],workflow_repository=REPO,workflow_path=WORKFLOW,workflow_commit=req['workflow_sha'],run_id=str(run['id']),run_attempt=str(run['run_attempt']),job='diagnostic',configuration='Debug',optimization='native Debug -Onone')
         if m['schema_version'] != 1 or m['inputs'] != expected or any(rt.get(k)!=v for k,v in fields.items()): raise DiagnosticError()
@@ -164,7 +167,7 @@ def verify_manifest(root, req, run):
                 return 1
             raise DiagnosticError()
         if ex['outcome'] not in ('passed','failed') or any(type(ex[k]) is not int or ex[k] < 0 for k in ('passed','failed','skipped')) or ex['passed']+ex['failed'] < 1 or ex['xcresult_present'] is not True or not (root/'tests.xcresult').is_dir(): raise DiagnosticError()
-        if not rt.get('destination_udid') or rt.get('runtime') != 'com.apple.CoreSimulator.SimRuntime.iOS-26-5' or rt.get('arch') != 'arm64': raise DiagnosticError()
+        if not rt.get('destination_udid') or rt.get('runtime') != 'com.apple.CoreSimulator.SimRuntime.iOS-26-5': raise DiagnosticError()
         if ex['xcode_exit'] != stages['test'] or type(ex['xcode_exit']) is not int: raise DiagnosticError()
         if ex['outcome']=='passed':
             if any(v != 0 for v in stages.values()) or ex['xcode_exit'] != 0 or ex['failed'] != 0 or run['conclusion'] != 'success': raise DiagnosticError()
@@ -246,11 +249,15 @@ def execute_fetch(req, api, work, deadline, runner=process, sleep=time.sleep, cl
 def main(argv=None):
     parser=argparse.ArgumentParser(); sub=parser.add_subparsers(dest='command',required=True)
     p=sub.add_parser('run'); p.add_argument('ref'); p.add_argument('sha'); p.add_argument('selector'); p.add_argument('--device',default='iPhone 17')
+    p.add_argument('--intel',action='store_true',help='Use the standard Intel simulator runner')
     p=sub.add_parser('fetch'); p.add_argument('descriptor')
     try:
         args=parser.parse_args(argv); os.umask(0o077)
         if args.command=='run':
             req=validate_inputs(args.ref,args.sha,args.selector,str(uuid.uuid4()),args.device)
+            if args.intel:
+                req['intel']=True
+            inputs=req.copy()
             branch_tip=process(['git','-C',SOURCE,'ls-remote','--exit-code','origin','refs/heads/'+req['ref']]).decode().split()[0]
             if not re.fullmatch('[0-9a-f]{40}',branch_tip): raise DiagnosticError()
             process(['git','-C',SOURCE,'merge-base','--is-ancestor',req['sha'],branch_tip])
@@ -260,7 +267,7 @@ def main(argv=None):
             ROOT.mkdir(mode=0o700,parents=True,exist_ok=True); work=ROOT/req['request_id']; work.mkdir(mode=0o700)
             descriptor=work/'request.json'; descriptor.write_text(json.dumps(req)+'\n'); os.chmod(descriptor,0o600)
             print('request='+str(descriptor),flush=True)
-            api.json('POST',API+'/actions/workflows/ios-diagnostic-tests.yml/dispatches',{'ref':'main','inputs':{k:req[k] for k in ('ref','sha','selector','request_id','device')}})
+            api.json('POST',API+'/actions/workflows/ios-diagnostic-tests.yml/dispatches',{'ref':'main','inputs':inputs})
         else:
             descriptor=Path(args.descriptor); req=json.loads(descriptor.read_text())
             validate_inputs(*(req[k] for k in ('ref','sha','selector','request_id','device')))
