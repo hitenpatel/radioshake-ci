@@ -12,12 +12,26 @@ except ImportError:
 
 WORKFLOW = Path(__file__).resolve().parents[1] / "workflows/emulator-e2e.yml"
 STEPS = {s.get("id", s["name"]): s for s in yaml.safe_load(WORKFLOW.read_text())["jobs"]["e2e"]["steps"]}
+CHECKS = yaml.safe_load(WORKFLOW.with_name("main-checks.yml").read_text())["jobs"]["unit-lint"]["steps"]
+BUILD_STEPS = {
+    "build": (STEPS["build"], ":app:assembleDebug :app:assembleDebugAndroidTest"),
+    "unit-tests": (next(s for s in CHECKS if s.get("id") == "unit-tests"),
+                   ":app:testDebugUnitTest :shared:jvmTest :shared:testDebugUnitTest :wear:testDebugUnitTest"),
+    "lint": (next(s for s in CHECKS if s.get("id") == "lint"), ":app:lintDebug :wear:lintDebug"),
+}
 
 
 class EmulatorBuild(unittest.TestCase):
     def build(self, first, expected_calls, expected_status, second=0):
+        for key, (step, tasks) in BUILD_STEPS.items():
+            with self.subTest(step=key, first=first, second=second):
+                self.run_step(step, tasks, first, expected_calls, expected_status, second)
+
+    def run_step(self, step, tasks, first, expected_calls, expected_status, second):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp) / "src"
+            root.mkdir()
+            (Path(tmp) / "ci").symlink_to(WORKFLOW.parents[2], target_is_directory=True)
             for name, script in {
                 "gradlew": """
 echo "$*" >> calls
@@ -25,6 +39,8 @@ if [ "$(wc -l < calls)" -ge 2 ]; then exit "$SECOND"; fi
 case "$FIRST" in
     ok) exit 0 ;;
     plugin) echo "Plugin Repositories (could not resolve plugin artifact 'app.cash.sqldelight:app.cash.sqldelight.gradle.plugin:2.0.2')" >&2 ;;
+    direct) echo "Plugin Repositories (could not resolve plugin artifact 'app.cash.sqldelight:gradle-plugin:2.0.2')" >&2 ;;
+    unrelated) echo "Plugin Repositories (could not resolve plugin artifact 'app.cash.sqldelight:another-plugin:2.0.2')" >&2 ;;
     *) echo "Compilation failed" >&2 ;;
 esac
 exit 7
@@ -34,25 +50,27 @@ exit 7
                 (root / name).write_text("#!/bin/sh\n" + script)
                 (root / name).chmod(0o755)
             result = subprocess.run(
-                ["bash", "-eo", "pipefail", "-c", STEPS["build"]["run"]],
+                ["bash", "-eo", "pipefail", "-c", step["run"]],
                 cwd=root, capture_output=True, text=True,
                 env=dict(PATH=f"{root}:{os.environ['PATH']}", ANDROID_HOME=tmp,
                          FIRST=first, SECOND=str(second), GITHUB_OUTPUT="output"),
             )
             self.assertEqual(result.returncode, expected_status, result.stdout + result.stderr)
-            self.assertEqual((root / "calls").read_text().splitlines(),
-                             [":app:assembleDebug :app:assembleDebugAndroidTest"] * expected_calls)
-            self.assertEqual((root / "output").exists(), expected_status == 0)
+            self.assertEqual((root / "calls").read_text().splitlines(), [tasks] * expected_calls)
+            if step["id"] == "build":
+                self.assertEqual((root / "output").exists(), expected_status == 0)
 
     def test_first_try(self):
         self.build("ok", 1, 0)
 
     def test_retries_plugin_resolution_once(self):
-        self.build("plugin", 2, 0)
-        self.build("plugin", 2, 9, second=9)
+        for kind in ("plugin", "direct"):
+            self.build(kind, 2, 0)
+            self.build(kind, 2, 9, second=9)
 
     def test_no_retry_for_compilation_error(self):
         self.build("compilation", 1, 7)
+        self.build("unrelated", 1, 7)
 
 
 class EmulatorDiagnostics(unittest.TestCase):
