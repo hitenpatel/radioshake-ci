@@ -16,6 +16,10 @@ on:
         type: string
         required: false
         default: ''
+      intel:
+        description: Use a standard Intel runner for refs with the iosX64 framework
+        type: boolean
+        default: false
       device:
         description: 'iOS Simulator device name'
         type: choice
@@ -48,7 +52,9 @@ env:
 jobs:
   ios-maestro:
     name: ios-maestro (${{ inputs.device || 'iPhone 17' }})
-    runs-on: macos-26
+    runs-on: ${{ inputs.intel && 'macos-26-intel' || 'macos-26' }}
+    env:
+      BREW_BIN: ${{ inputs.intel && '/usr/local/bin' || '/opt/homebrew/bin' }}
     timeout-minutes: 90
     steps:
       - name: Check out trusted CI helpers
@@ -223,7 +229,7 @@ jobs:
           mkdir -p /tmp/ios-maestro-encrypted
           trap 'rm -f /tmp/ios-maestro-key /tmp/ios-maestro-bundle.tgz' EXIT
           test -d "$EVIDENCE"
-          export PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+          export PATH="$BREW_BIN:/usr/bin:/bin:/usr/sbin:/sbin"
           python3 -I -c 'import runpy, sys; sys.path.insert(0, "ci/.github/scripts"); runpy.run_module("ios_diagnostic", run_name="__main__")' scan
           unset FORGEJO_CLONE_TOKEN
           tar -czf /tmp/ios-maestro-bundle.tgz -C "$EVIDENCE" .
@@ -257,7 +263,7 @@ jobs:
           set -euo pipefail
           test -n "$E2E_INGEST_URL"
           test -n "$E2E_INGEST_TOKEN"
-          export PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+          export PATH="$BREW_BIN:/usr/bin:/bin:/usr/sbin:/sbin"
           python3 -I ci/.github/scripts/ios_maestro.py publish > /tmp/ios-maestro-publish.json
           code=$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' \
             -H "Authorization: Bearer $E2E_INGEST_TOKEN" \

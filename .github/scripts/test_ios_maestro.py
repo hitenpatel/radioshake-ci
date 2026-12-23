@@ -16,6 +16,19 @@ class MaestroWorkflow(unittest.TestCase):
         self.workflow = Path(__file__).parents[1] / "workflows/ios-maestro-e2e.yml"
         self.steps = yaml.safe_load(self.workflow.read_text())["jobs"]["ios-maestro"]["steps"]
 
+    def test_manual_intel_runner_uses_the_host_homebrew_prefix(self):
+        workflow = yaml.safe_load(self.workflow.read_text())
+        triggers = workflow.get("on", workflow.get(True))
+        self.assertEqual(list(triggers), ["workflow_dispatch"])
+        intel = triggers["workflow_dispatch"]["inputs"]["intel"]
+        self.assertEqual(intel["type"], "boolean")
+        self.assertIs(intel["default"], False)
+        job = workflow["jobs"]["ios-maestro"]
+        self.assertEqual(job["runs-on"], "${{ inputs.intel && 'macos-26-intel' || 'macos-26' }}")
+        self.assertEqual(job["env"]["BREW_BIN"], "${{ inputs.intel && '/usr/local/bin' || '/opt/homebrew/bin' }}")
+        commands = "\n".join(s.get("run", "") for s in self.steps)
+        self.assertEqual(commands.count('export PATH="$BREW_BIN:/usr/bin:/bin:/usr/sbin:/sbin"'), 2)
+
     def test_build_identity_and_evidence(self):
         commands = "\n".join(s.get("run", "") for s in self.steps)
         self.assertIn("ios_maestro.py before", commands)
