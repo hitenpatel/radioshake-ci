@@ -42,17 +42,25 @@ env:
   XCODE_APP: /Applications/Xcode_26.6.app
   SIM_RUNTIME: com.apple.CoreSimulator.SimRuntime.iOS-26-5
   APP_ID: com.radioshake.debug
-  MAESTRO_VERSION: 2.8.0
+  EVIDENCE: /tmp/ios-maestro-out
+  PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
   ios-maestro:
     name: ios-maestro (${{ inputs.device || 'iPhone 17' }})
     runs-on: macos-26
     timeout-minutes: 90
-    outputs:
-      commit_sha: ${{ steps.clone.outputs.sha }}
-      commit_msg: ${{ steps.clone.outputs.msg }}
     steps:
+      - name: Check out trusted CI helpers
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: ci
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            .github/screenshots-pub.pem
+          sparse-checkout-cone-mode: false
+
       - name: Clone private source
         id: clone
         env:
@@ -62,21 +70,23 @@ jobs:
           TARGET_SHA: ${{ inputs.sha }}
         run: |
           set -euo pipefail
+          mkdir -p "$EVIDENCE"
+          git check-ref-format --branch "$TARGET_REF" >/dev/null
+          [[ -z "$TARGET_SHA" || "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
           AUTH=$(printf 'oauth2:%s' "$TOKEN" | base64 | tr -d '\n')
           echo "::add-mask::$AUTH"
           echo "::add-mask::$TOKEN"
           echo "::add-mask::$HOST"
           git -c http.extraheader="AUTHORIZATION: basic $AUTH" \
-            clone --branch "$TARGET_REF" "https://${HOST}/hiten/RadioShake.git" src
+            clone --branch "$TARGET_REF" "https://${HOST}/hiten/RadioShake.git" src >/dev/null 2>&1
           if [ -n "$TARGET_SHA" ]; then
             git -C src merge-base --is-ancestor "$TARGET_SHA" "refs/remotes/origin/$TARGET_REF"
-            git -C src checkout --detach "$TARGET_SHA"
+            git -C src checkout -q --detach "$TARGET_SHA"
           fi
           SHA=$(git -C src rev-parse HEAD)
-          MSG=$(git -C src log -1 --format=%s)
-          ! git -C src config --local --get-regexp 'http\..*extraheader'
+          if git -C src config --local --get-regexp 'http\..*extraheader' >/dev/null; then exit 1; fi
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-          echo "msg=$MSG" >> "$GITHUB_OUTPUT"
+          echo "Selected source commit $SHA"
 
       - name: Set up JDK 21
         uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
@@ -97,9 +107,12 @@ jobs:
           sudo mv /tmp/xcodegen/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
           sudo cp -R /tmp/xcodegen/xcodegen/share/* /usr/local/share/
           xcodegen --version
-          curl -fsSL "https://get.maestro.mobile.dev" | MAESTRO_VERSION="$MAESTRO_VERSION" bash
-          echo "$HOME/.maestro/bin" >> "$GITHUB_PATH"
-          "$HOME/.maestro/bin/maestro" --version
+          curl -fsSL -o /tmp/maestro.zip "https://github.com/mobile-dev-inc/Maestro/releases/download/cli-2.8.0/maestro.zip"
+          echo "b3e561161904fb391875ca5834d5b22cf0b01c052dd1b408ad83e30d8f8951b3  /tmp/maestro.zip" | shasum -a 256 -c
+          unzip -q /tmp/maestro.zip -d /tmp
+          chmod +x /tmp/maestro/bin/maestro
+          echo "/tmp/maestro/bin" >> "$GITHUB_PATH"
+          /tmp/maestro/bin/maestro --version
 
       - name: Build shared framework and Debug simulator app
         id: build
@@ -107,12 +120,15 @@ jobs:
           SHA: ${{ steps.clone.outputs.sha }}
         run: |
           set -euo pipefail
+          exec > "$EVIDENCE/build.log" 2>&1
           cd src
-          ./gradlew --no-daemon :shared:assembleRadioShakeSharedDebugXCFramework
+          python3 ../ci/.github/scripts/ios_maestro.py before
+          ./gradlew --no-daemon -Dorg.gradle.workers.max=2 :shared:assembleRadioShakeSharedDebugXCFramework
           mkdir -p shared/build/XCFrameworks/current
           ln -sfn "$PWD/shared/build/XCFrameworks/debug/RadioShakeShared.xcframework" \
             shared/build/XCFrameworks/current/RadioShakeShared.xcframework
           (cd ios && xcodegen generate --spec project.yml)
+          python3 ../ci/.github/scripts/ios_maestro.py after
           xcodebuild build \
             -project ios/RadioShake.xcodeproj \
             -scheme RadioShake \
@@ -124,28 +140,7 @@ jobs:
           test -d "$APP_PATH"
           echo "app_path=$APP_PATH" >> "$GITHUB_OUTPUT"
 
-          python3 - "$APP_PATH" "$SHA" "$APP_ID" <<'PY'
-          import json, subprocess, sys
-          from pathlib import Path
-          sys.path.insert(0, str(Path('ci/ios').resolve()))
-          import maestro_runner as m
-          app_path = Path(sys.argv[1]).resolve()
-          sha = sys.argv[2]
-          app_id = sys.argv[3]
-          xcode = subprocess.check_output(['xcodebuild', '-version'], text=True).strip()
-          sdk = subprocess.check_output(['xcrun', '--sdk', 'iphonesimulator', '--show-sdk-version'], text=True).strip()
-          maestro = subprocess.check_output(['maestro', '--version'], text=True).strip()
-          manifest = {
-              'schema': 1,
-              'sha': sha,
-              'appId': app_id,
-              'bundleDigest': m.tree_digest(app_path),
-              'flowTreeDigest': m.tree_digest(Path('.maestro/ios').resolve()),
-              'toolVersions': {'xcode': xcode, 'iosSdk': sdk, 'maestro': maestro},
-              'buildInputs': {'schema': 1, 'before': [], 'after': []},
-          }
-          Path('/tmp/ios-maestro-build-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-          PY
+          python3 ../ci/.github/scripts/ios_maestro.py manifest "$APP_PATH"
 
       - name: Erase and boot named simulator
         id: sim
@@ -170,20 +165,20 @@ jobs:
       - name: Run iOS Maestro suite
         id: run
         env:
-          IOS_MAESTRO_BUILD_MANIFEST: /tmp/ios-maestro-build-manifest.json
+          IOS_MAESTRO_BUILD_MANIFEST: /tmp/ios-maestro-out/build-manifest.json
           UDID: ${{ steps.sim.outputs.udid }}
           APP_PATH: ${{ steps.build.outputs.app_path }}
           SHA: ${{ steps.clone.outputs.sha }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/ios-maestro-out
-          AUDIO_FIXTURE=$(find src/ios/Fixtures -name '*.mp3' | head -n 1)
+          AUDIO_FIXTURE=src/ios/Tests/RadioShakeTests/Fixtures/controlled-stream-tone.mp3
           test -n "$AUDIO_FIXTURE"
           python3 src/ci/ios/stream_fixture_server.py \
             --host 127.0.0.1 \
             --port 38764 \
             --audio "$AUDIO_FIXTURE" \
-            --output /tmp/ios-maestro-out/stream-server.json \
+            --output /tmp/ios-maestro-out/stream-server \
             > /tmp/ios-maestro-out/stream-server.log 2>&1 &
           SERVER_PID=$!
           trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
@@ -191,6 +186,8 @@ jobs:
             if curl -fsS http://127.0.0.1:38764/health >/dev/null 2>&1; then break; fi
             sleep 0.25
           done
+          kill -0 "$SERVER_PID"
+          curl -fsS http://127.0.0.1:38764/health >/dev/null
           python3 src/ci/ios/maestro_runner.py \
             --udid "$UDID" \
             --app "$APP_PATH" \
@@ -210,13 +207,37 @@ jobs:
             xcrun simctl spawn "$UDID" log show --last 15m --style compact > /tmp/ios-maestro-out/sim-diagnostics/sim.log 2>&1 || true
           fi
 
-      - name: Upload Maestro evidence
+          if [ -n "$UDID" ]; then xcrun simctl shutdown "$UDID" || true; fi
+
+      - name: Scan and encrypt evidence
+        id: encrypt
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        env:
+          FORGEJO_CLONE_TOKEN: ${{ secrets.FORGEJO_CLONE_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ios-maestro-encrypted
+          trap 'rm -f /tmp/ios-maestro-key /tmp/ios-maestro-bundle.tgz' EXIT
+          test -d "$EVIDENCE"
+          command -v zstd >/dev/null 2>&1 || brew install zstd >/dev/null 2>&1
+          python3 ci/.github/scripts/ios_diagnostic.py scan
+          unset FORGEJO_CLONE_TOKEN
+          tar -czf /tmp/ios-maestro-bundle.tgz -C "$EVIDENCE" .
+          OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
+          "$OPENSSL" rand -hex 32 > /tmp/ios-maestro-key
+          "$OPENSSL" enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass file:/tmp/ios-maestro-key -in /tmp/ios-maestro-bundle.tgz -out /tmp/ios-maestro-encrypted/bundle.tgz.enc
+          "$OPENSSL" pkeyutl -encrypt -pubin -inkey ci/.github/screenshots-pub.pem -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in /tmp/ios-maestro-key -out /tmp/ios-maestro-encrypted/key.enc
+
+      - name: Upload encrypted Maestro evidence
+        if: ${{ always() && steps.encrypt.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ios-maestro-evidence-${{ github.run_id }}
-          path: /tmp/ios-maestro-out
+          name: ios-maestro-encrypted-${{ github.run_id }}
           retention-days: 14
+          if-no-files-found: error
+          path: |
+            /tmp/ios-maestro-encrypted/bundle.tgz.enc
+            /tmp/ios-maestro-encrypted/key.enc
 
       - name: Publish results to dashboard
         if: always()
@@ -224,43 +245,21 @@ jobs:
           E2E_INGEST_URL: ${{ secrets.E2E_INGEST_URL }}
           E2E_INGEST_TOKEN: ${{ secrets.E2E_INGEST_TOKEN }}
           COMMIT_SHA: ${{ steps.clone.outputs.sha || 'unknown' }}
-          COMMIT_MSG: ${{ steps.clone.outputs.msg || '' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          SUITE_ID_INPUT: ${{ inputs.suite_id }}
+          SUITE_ID: ${{ inputs.suite_id || format('ios-{0}-{1}', github.run_id, github.run_attempt) }}
+          INCOMPLETE: ${{ job.status }}
         run: |
           set -euo pipefail
           test -n "$E2E_INGEST_URL"
           test -n "$E2E_INGEST_TOKEN"
-          RESULTS=/tmp/ios-maestro-out/evidence/results.json
-          test -f "$RESULTS"
-          SUITE_ID="${SUITE_ID_INPUT:-ios-maestro-${GITHUB_RUN_ID}}"
-          python3 - "$RESULTS" "$SUITE_ID" <<'PY' > /tmp/ios-maestro-publish.json
-          import json, os, sys
-          data = json.load(open(sys.argv[1]))
-          flows = data.get('flows', [])
-          passed = sum(1 for f in flows if f.get('status') == 'passed')
-          failed = sum(1 for f in flows if f.get('status') != 'passed')
-          payload = {
-              'project': 'radioshake',
-              'platform': 'ios',
-              'suite_id': sys.argv[2],
-              'workflow': 'ios-maestro-e2e',
-              'commit_sha': os.environ['COMMIT_SHA'],
-              'commit_msg': os.environ['COMMIT_MSG'],
-              'run_url': os.environ['RUN_URL'],
-              'status': 'passed' if (not data.get('infrastructureFailures') and flows and failed == 0) else 'failed',
-              'passed': passed,
-              'failed': failed,
-              'total': len(flows),
-              'tiers': data.get('tiers', []),
-              'bundle_digest': data.get('bundleDigest'),
-              'flow_tree_digest': data.get('flowTreeDigest'),
-          }
-          print(json.dumps(payload))
-          PY
-          curl -fsS --max-time 20 \
-            -X POST \
+          python3 ci/.github/scripts/ios_maestro.py publish > /tmp/ios-maestro-publish.json
+          code=$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' \
             -H "Authorization: Bearer $E2E_INGEST_TOKEN" \
             -H "Content-Type: application/json" \
             --data-binary @/tmp/ios-maestro-publish.json \
-            "${E2E_INGEST_URL}/v1/suites"
+            "${E2E_INGEST_URL%/}/v1/runs")
+          [[ "$code" =~ ^2[0-9][0-9]$ ]]
+
+      - name: Clean up private evidence
+        if: always()
+        run: rm -rf "$EVIDENCE" /tmp/ios-maestro-publish.json /tmp/ios-maestro-dd
