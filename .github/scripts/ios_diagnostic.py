@@ -71,14 +71,15 @@ def summarize_execution(selector, xcode_exit, log_text, xcresult_present):
     # XCTest counts individual issues in the suite summary. A failed assertion and a
     # teardown failure can belong to the same case. Only reconcile extra issues when
     # every error identifies a failed case and both the suite and xcodebuild failed.
-    failures = counts['failed']
-    if (xcode_exit and suites == ['failed'] and len(issues) > failures
+    totals = (sum(counts.values()), counts['skipped'])
+    summary_matches = summaries == [(*totals, counts['failed'])]
+    if (not summary_matches and xcode_exit and suites == ['failed'] and len(issues) > counts['failed']
             and set(issues) == failed_cases):
-        failures = len(issues)
+        summary_matches = summaries == [(*totals, len(issues))]
     complete = bool(xcresult_present and len(suites) == 1 and seen
                     and (method is None or sum(counts.values()) == 1)
                     and counts['passed'] + counts['failed'] > 0 and not invalid
-                    and summaries == [(sum(counts.values()), counts['skipped'], failures)])
+                    and summary_matches)
     outcome = 'passed' if complete and xcode_exit == 0 and not counts['failed'] and suites == ['passed'] else ('failed' if complete else 'incomplete')
     return dict(xcode_exit=xcode_exit, xcresult_present=bool(xcresult_present), **counts, outcome=outcome)
 

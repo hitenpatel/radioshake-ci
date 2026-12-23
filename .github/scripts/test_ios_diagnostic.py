@@ -118,6 +118,21 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(d.summarize_execution(selector, 0, log, True)['outcome'], 'incomplete')
         self.assertEqual(d.summarize_execution(selector, 65, log, False)['outcome'], 'incomplete')
 
+    def test_duplicate_issue_output_does_not_override_a_matching_case_count(self):
+        issue = 'Fixture.swift:12: error: -[RadioShakeTests.ExampleTests testOne] : failed\n'
+        log = issue * 2 + case(result='failed') + suite(result='failed', failures=1)
+        self.assertEqual(d.summarize_execution(SELECTOR, 65, log, True)['outcome'], 'failed')
+
+    def test_class_summary_reconciles_issues_for_each_failed_case(self):
+        issue = 'Fixture.swift:12: error: -[RadioShakeTests.ExampleTests testOne] : failed\n'
+        log = (issue + issue.replace(':12:', ':13:') + case(result='failed')
+               + case('testTwo') + issue.replace('testOne', 'testThree')
+               + case('testThree', result='failed') + suite(result='failed', count=3, failures=3))
+        result = d.summarize_execution(SELECTOR, 65, log, True)
+        self.assertEqual((result['outcome'], result['passed'], result['failed']), ('failed', 1, 2))
+        wrong = log.replace('testThree] :', 'testOne] :')
+        self.assertEqual(d.summarize_execution(SELECTOR, 65, wrong, True)['outcome'], 'incomplete')
+
     def test_native_skipped_summary_matches_terminal_counts(self):
         summary = "\t Executed 2 tests, with 1 test skipped and 0 failures (0 unexpected) in 0.001 (0.002) seconds\n"
         suite_line = "Test Suite 'ExampleTests' passed at 2026-11-07 07:54:30.810.\n"
