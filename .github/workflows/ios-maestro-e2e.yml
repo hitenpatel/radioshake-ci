@@ -107,6 +107,8 @@ jobs:
           sudo mv /tmp/xcodegen/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
           sudo cp -R /tmp/xcodegen/xcodegen/share/* /usr/local/share/
           xcodegen --version
+          command -v zstd >/dev/null 2>&1 || brew install zstd >/dev/null 2>&1
+          test -x "$(brew --prefix openssl@3)/bin/openssl" || brew install openssl@3 >/dev/null 2>&1
           curl -fsSL -o /tmp/maestro.zip "https://github.com/mobile-dev-inc/Maestro/releases/download/cli-2.8.0/maestro.zip"
           echo "b3e561161904fb391875ca5834d5b22cf0b01c052dd1b408ad83e30d8f8951b3  /tmp/maestro.zip" | shasum -a 256 -c
           unzip -q /tmp/maestro.zip -d /tmp
@@ -120,7 +122,8 @@ jobs:
           SHA: ${{ steps.clone.outputs.sha }}
         run: |
           set -euo pipefail
-          exec > "$EVIDENCE/build.log" 2>&1
+          exec 3>&1 > "$EVIDENCE/build.log" 2>&1
+          trap 'echo BUILD_STAGE_FAILED >&3' ERR
           cd src
           python3 ../ci/.github/scripts/ios_maestro.py before
           ./gradlew --no-daemon -Dorg.gradle.workers.max=2 :shared:assembleRadioShakeSharedDebugXCFramework
@@ -173,7 +176,7 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/ios-maestro-out
           AUDIO_FIXTURE=src/ios/Tests/RadioShakeTests/Fixtures/controlled-stream-tone.mp3
-          test -n "$AUDIO_FIXTURE"
+          test -f "$AUDIO_FIXTURE"
           python3 src/ci/ios/stream_fixture_server.py \
             --host 127.0.0.1 \
             --port 38764 \
@@ -194,9 +197,10 @@ jobs:
             --app-id "$APP_ID" \
             --sha "$SHA" \
             --suite src/.maestro/ios/suite.json \
-            --output /tmp/ios-maestro-out/evidence
+            --output "$EVIDENCE/evidence" > "$EVIDENCE/runner.log" 2>&1
 
       - name: Collect simulator diagnostics
+        id: collect
         if: always()
         env:
           UDID: ${{ steps.sim.outputs.udid }}
@@ -219,8 +223,8 @@ jobs:
           mkdir -p /tmp/ios-maestro-encrypted
           trap 'rm -f /tmp/ios-maestro-key /tmp/ios-maestro-bundle.tgz' EXIT
           test -d "$EVIDENCE"
-          command -v zstd >/dev/null 2>&1 || brew install zstd >/dev/null 2>&1
-          python3 ci/.github/scripts/ios_diagnostic.py scan
+          export PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+          python3 -I -c 'import runpy, sys; sys.path.insert(0, "ci/.github/scripts"); runpy.run_module("ios_diagnostic", run_name="__main__")' scan
           unset FORGEJO_CLONE_TOKEN
           tar -czf /tmp/ios-maestro-bundle.tgz -C "$EVIDENCE" .
           OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
@@ -229,6 +233,7 @@ jobs:
           "$OPENSSL" pkeyutl -encrypt -pubin -inkey ci/.github/screenshots-pub.pem -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in /tmp/ios-maestro-key -out /tmp/ios-maestro-encrypted/key.enc
 
       - name: Upload encrypted Maestro evidence
+        id: upload
         if: ${{ always() && steps.encrypt.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -247,19 +252,20 @@ jobs:
           COMMIT_SHA: ${{ steps.clone.outputs.sha || 'unknown' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           SUITE_ID: ${{ inputs.suite_id || format('ios-{0}-{1}', github.run_id, github.run_attempt) }}
-          INCOMPLETE: ${{ job.status }}
+          INCOMPLETE: ${{ steps.collect.outcome != 'success' || steps.upload.outcome != 'success' }}
         run: |
           set -euo pipefail
           test -n "$E2E_INGEST_URL"
           test -n "$E2E_INGEST_TOKEN"
-          python3 ci/.github/scripts/ios_maestro.py publish > /tmp/ios-maestro-publish.json
+          export PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+          python3 -I ci/.github/scripts/ios_maestro.py publish > /tmp/ios-maestro-publish.json
           code=$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' \
             -H "Authorization: Bearer $E2E_INGEST_TOKEN" \
             -H "Content-Type: application/json" \
             --data-binary @/tmp/ios-maestro-publish.json \
             "${E2E_INGEST_URL%/}/v1/runs")
-          [[ "$code" =~ ^2[0-9][0-9]$ ]]
+          [[ "$code" =~ ^2[0-9][0-9]$ ]] || { echo "Dashboard HTTP $code"; exit 1; }
 
       - name: Clean up private evidence
         if: always()
-        run: rm -rf "$EVIDENCE" /tmp/ios-maestro-publish.json /tmp/ios-maestro-dd
+        run: rm -rf "$EVIDENCE" /tmp/ios-maestro-publish.json /tmp/ios-maestro-dd /tmp/ios-maestro-encrypted

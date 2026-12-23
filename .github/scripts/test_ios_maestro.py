@@ -1,4 +1,7 @@
 import hashlib
+import json
+import os
+from unittest.mock import patch
 from pathlib import Path
 import subprocess
 import tempfile
@@ -20,13 +23,17 @@ class MaestroWorkflow(unittest.TestCase):
         self.assertLess(commands.index("ios_maestro.py before"), commands.index("./gradlew"))
         self.assertLess(commands.index("ios_maestro.py after"), commands.index("xcodebuild build"))
         self.assertIn("ios_maestro.py manifest", commands)
-        self.assertIn("ios_diagnostic.py scan", commands)
+        self.assertIn('run_module("ios_diagnostic"', commands)
         upload, = [s for s in self.steps if s.get("uses", "").startswith("actions/upload-artifact@")]
         self.assertEqual({"key.enc", "bundle.tgz.enc"},
                          {Path(p).name for p in upload["with"]["path"].splitlines()})
         self.assertEqual(upload["with"]["if-no-files-found"], "error")
         self.assertEqual(upload["with"]["retention-days"], 14)
         self.assertIn("/v1/runs", commands)
+        publish, = [s for s in self.steps if "/v1/runs" in s.get("run", "")]
+        self.assertNotIn("job.status", str(publish["env"]))
+        self.assertIn("steps.upload.outcome", str(publish["env"]))
+        self.assertIn("steps.collect.outcome", str(publish["env"]))
         self.assertNotIn("/v1/suites", commands)
         self.assertNotIn(" | MAESTRO_VERSION=", commands)
         self.assertIn("simctl shutdown", commands[commands.index("maestro_runner.py"):])
@@ -34,9 +41,12 @@ class MaestroWorkflow(unittest.TestCase):
     def test_manifest_records_generated_content_and_source_commit(self):
         import ios_maestro as m
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve() / "work"
+            root.mkdir()
+            link = root.parent / "link"
+            link.symlink_to(root, target_is_directory=True)
             def git(*args):
-                return subprocess.check_output(["git", "-C", tmp, *args], text=True).strip()
+                return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
             git("init", "-q")
             plist = root / "ios/App/Info.plist"
             plist.parent.mkdir(parents=True)
@@ -45,7 +55,12 @@ class MaestroWorkflow(unittest.TestCase):
             git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "init")
             sha = git("rev-parse", "HEAD")
             scopes = ["ios", "shared"]
-            before = m.snapshot(root, scopes, sha, pristine=True)
+            before = m.snapshot(link, scopes, sha, pristine=True)
+            extra = root / "ios/extra.swift"
+            extra.write_text("unexpected")
+            with self.assertRaises(ValueError):
+                m.snapshot(root, scopes, sha, pristine=True)
+            extra.unlink()
             plist.write_text("generated")
             with self.assertRaises(ValueError):
                 m.snapshot(root, scopes, sha, pristine=True)
@@ -69,7 +84,7 @@ class MaestroWorkflow(unittest.TestCase):
         import ios_maestro as m
         self.assertGreater(m.payload({}, False)["tiers"][0]["failed"], 0)
         result = dict(verifiedSha="a" * 40, durationSeconds=9,
-                      flows=[dict(id="smoke", status="passed")],
+                      flows=[dict(id="smoke", tier="smoke", status="passed")],
                       tiers=[dict(name="smoke", passed=1, failed=0, total=1, failed_flows=[])])
         payload = m.payload(result, False)
         self.assertEqual("simulator", payload["execution_target"])
@@ -79,5 +94,22 @@ class MaestroWorkflow(unittest.TestCase):
         self.assertEqual(9, payload["duration_seconds"])
         self.assertEqual("infra", m.payload(result, True)["tiers"][-1]["name"])
         result["flows"][0]["status"] = "flaky"
-        result["tiers"][0].update(passed=0, failed=1, failed_flows=["smoke"])
         self.assertEqual(1, m.payload(result, False)["tiers"][0]["failed"])
+        self.assertEqual(1, len(m.payload(result, False)["tiers"]))
+        result["infrastructureFailures"] = ["simulator-unavailable"]
+        self.assertEqual(["simulator-unavailable"], m.payload(result, False)["tiers"][-1]["failed_flows"])
+
+    def test_publisher_handles_missing_or_invalid_results(self):
+        import ios_maestro as m
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, EVIDENCE=tmp,
+                COMMIT_SHA="unknown", RUN_URL="", INCOMPLETE="false", SUITE_ID="ios-42"):
+            file = Path(tmp) / "evidence/results.json"
+            file.parent.mkdir()
+            for text in [None, "", "null", "[]", '{"tiers":null}', '{"flows":[null]}']:
+                if text is not None:
+                    file.write_text(text)
+                with patch("builtins.print") as output:
+                    m.main("publish")
+                doc = json.loads(output.call_args.args[0])
+                self.assertEqual(0, doc["duration_seconds"])
+                self.assertEqual(1, doc["tiers"][0]["failed"])

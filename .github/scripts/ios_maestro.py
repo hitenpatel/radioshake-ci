@@ -12,6 +12,7 @@ def git(root, *args):
 
 
 def snapshot(root, scopes, sha, pristine=False):
+    root = root.resolve()
     if git(root, "rev-parse", "HEAD").strip() != sha:
         raise ValueError("unexpected checkout")
     if pristine and git(root, "status", "--porcelain", "--untracked-files=all", "--", *scopes):
@@ -32,7 +33,7 @@ def snapshot(root, scopes, sha, pristine=False):
 def manifest(runner, root, app, sha, app_id, before, after, tools):
     original = dict(before)
     return dict(schema=1, verifiedSha=sha, appId=app_id, toolVersions=tools,
-                bundleDigest=runner.tree_digest(app),
+                bundleDigest=runner.tree_digest(app.resolve()),
                 flowTreeDigest=runner.tree_digest(root / ".maestro/ios"),
                 buildInputs=dict(schema=1, paths=runner.BUILD_INPUT_PATHS,
                                  before=before, after=after,
@@ -40,11 +41,34 @@ def manifest(runner, root, app, sha, app_id, before, after, tools):
 
 
 def payload(result, incomplete):
-    tiers = list(result.get("tiers", []))
-    if incomplete or not result.get("flows") or not tiers:
-        tiers.append(dict(name="infra", passed=0, failed=1, total=1, failed_flows=["incomplete"]))
+    # Only the final outcome of each flow counts, even after a retry.
+    if not isinstance(result, dict):
+        result = {}
+    counts = {}
+    flows = result.get("flows")
+    failures = result.get("infrastructureFailures", [])
+    if not isinstance(failures, list) or not all(isinstance(x, str) for x in failures):
+        failures = ["invalid-results"]
+    for flow in flows if isinstance(flows, list) else []:
+        if not isinstance(flow, dict) or not all(isinstance(flow.get(k), str) for k in ("tier", "id", "status")):
+            incomplete = True
+            continue
+        name = flow["tier"]
+        tier = counts.setdefault(name, dict(name=name, passed=0, failed=0, total=0, failed_flows=[]))
+        tier["total"] += 1
+        if flow["status"] == "passed":
+            tier["passed"] += 1
+        else:
+            tier["failed"] += 1
+            tier["failed_flows"].append(flow["id"])
+    tiers = list(counts.values())
+    if incomplete or (not tiers and not failures):
+        failures = [*failures, "incomplete"]
+    if failures:
+        tiers.append(dict(name="infra", passed=0, failed=len(failures), total=len(failures), failed_flows=failures))
+    duration = result.get("durationSeconds")
     return dict(project="radioshake", platform="ios", execution_target="simulator",
-                workflow="ios-maestro-e2e", duration_seconds=result.get("durationSeconds"),
+                workflow="ios-maestro-e2e", duration_seconds=duration if isinstance(duration, (int, float)) else 0,
                 tiers=tiers)
 
 
@@ -55,7 +79,7 @@ def main(stage):
             result = json.loads((out / "evidence/results.json").read_text())
         except (OSError, ValueError):
             result = {}
-        doc = payload(result, os.environ["INCOMPLETE"] != "success")
+        doc = payload(result, os.environ["INCOMPLETE"] == "true")
         doc.update(commit_sha=os.environ["COMMIT_SHA"], suite_id=os.environ["SUITE_ID"],
                    run_url=os.environ["RUN_URL"])
         print(json.dumps(doc))
