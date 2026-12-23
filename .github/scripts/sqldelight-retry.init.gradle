@@ -1,0 +1,13 @@
+// RAD-246: try Google's Maven Central mirror first on a SQLDelight lookup retry.
+// Only plugin resolution for this group uses the mirror. Keep the usual repositories
+// available if the mirror does not yet have a particular version.
+settingsEvaluated { settings ->
+    def repos = settings.pluginManagement.repositories
+    def mirror = repos.maven {
+        name = 'SQLDelightRetry'
+        url = 'https://maven-central.storage-download.googleapis.com/maven2/'
+        content { includeGroup('app.cash.sqldelight') }
+    }
+    repos.remove(mirror)
+    repos.addFirst(mirror)
+}

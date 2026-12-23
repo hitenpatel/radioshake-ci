@@ -56,7 +56,14 @@ exit 7
                          FIRST=first, SECOND=str(second), GITHUB_OUTPUT="output"),
             )
             self.assertEqual(result.returncode, expected_status, result.stdout + result.stderr)
-            self.assertEqual((root / "calls").read_text().splitlines(), [tasks] * expected_calls)
+            calls = (root / "calls").read_text().splitlines()
+            self.assertEqual(len(calls), expected_calls)
+            self.assertEqual(calls[0], tasks)
+            if expected_calls == 2:
+                flag, script, second_tasks = calls[1].split(" ", 2)
+                self.assertEqual(flag, "--init-script")
+                self.assertTrue((root / script).samefile(Path(__file__).with_name("sqldelight-retry.init.gradle")))
+                self.assertEqual(second_tasks, tasks)
             if step["id"] == "build":
                 self.assertEqual((root / "output").exists(), expected_status == 0)
 
