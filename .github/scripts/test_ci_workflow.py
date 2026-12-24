@@ -114,9 +114,9 @@ class WorkflowTests(unittest.TestCase):
         n = int(self.wf["env"]["UI_SHARDS"])
         caps = self.wf["env"]["UI_SHARD_CAPACITIES"].split(",")
         self.assertEqual(len(caps), n)
-        indices = json.dumps(list(range(n)), separators=(",", ":"))
         self.assertEqual(self.jobs["ui-shard"]["strategy"]["matrix"]["shard"],
-                         "${{ fromJSON(inputs.intel_missing && inputs.intel_job != 'combined' && '[2]' || '" + indices + "') }}")
+                         "${{ fromJSON(needs.resolve.outputs.ui_shards) }}")
+        self.assertEqual(self.jobs["resolve"]["outputs"]["ui_shards"], "${{ steps.parts.outputs.ui_shards }}")
         strategy = self.jobs["ui-shard"]["strategy"]
         self.assertFalse(strategy["fail-fast"])
         self.assertEqual(strategy["matrix"]["part"], "${{ fromJSON(needs.resolve.outputs.ui_parts) }}")
@@ -130,12 +130,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(job['name'], 'ui-shard-${{ matrix.shard }}'+suffix)
         self.assertEqual(self.steps(job)["Upload artifacts"]["with"]["name"], 'ios-'+job['name']+'-evidence')
 
-    def test_only_intel_shard_2_retry_can_request_parts(self):
+    def test_only_intel_single_shard_retry_can_request_parts(self):
         step = self.steps(self.jobs["resolve"])["Select UI parts"]
         self.assertEqual(step["id"], "parts")
         self.assertEqual(step["env"], {"INTEL": "${{ inputs.intel_missing }}", "SCOPE": "${{ inputs.intel_job }}",
                                        "REQUESTED": "${{ inputs.intel_parts }}"})
-        def run(intel, scope, requested, wanted):
+        def run(intel, scope, requested, wanted, shards=None):
             with tempfile.TemporaryDirectory() as d:
                 out = os.path.join(d, "out")
                 p = subprocess.run(["bash","-c",step["run"]],capture_output=True,text=True,
@@ -146,16 +146,23 @@ class WorkflowTests(unittest.TestCase):
                 else:
                     self.assertEqual(p.returncode, 0, p.stderr)
                     with open(out) as f:
-                        self.assertEqual(f.read().strip(), "ui_parts="+json.dumps(wanted, separators=(",",":")))
+                        output = dict(line.strip().split("=", 1) for line in f)
+                    self.assertEqual(json.loads(output["ui_parts"]), wanted)
+                    self.assertEqual(json.loads(output["ui_shards"]), shards if shards is not None
+                                     else list(range(int(self.wf["env"]["UI_SHARDS"]))))
         run("", "", "", [0])
         run("false", "all", "", [0])
-        for scope in ["all", "combined", "ui-shard-2"]:
-            run("true", scope, "", [0,1,2,3])
-        run("true", "ui-shard-2", "1,3", [1,3])
-        run("true", "ui-shard-2", "0", [0])
-        for scope in ["combined", "all", "validate", "ipad-ui"]:
+        run("true", "combined", "", [0,1,2,3])
+        run("true", "all", "", [0,1,2,3], [2])
+        for shard in range(3):
+            scope = f"ui-shard-{shard}"
+            run("true", scope, "", [0,1,2,3], [shard])
+            run("true", scope, "1,3", [1,3], [shard])
+            run("true", scope, "0", [0], [shard])
+            run("false", scope, "0", None)
+            run("false", scope, "", [0])
+        for scope in ["combined", "all", "validate", "ipad-ui", "ui-shard-3", "ui-shard-0,1"]:
             run("true", scope, "2", None)
-        run("false", "ui-shard-2", "0", None)
         for bad in ("0,0", "3,", "0,,1", "-1", "4", "2 3", "1;exit", "3\n"):
             run("true", "ui-shard-2", bad, None)
 
@@ -284,18 +291,20 @@ exit "$CODE"
     def test_only_a_manual_intel_run_can_select_a_single_failed_job(self):
         scope = self.wf.get("on", self.wf.get(True))["workflow_dispatch"]["inputs"]["intel_job"]
         self.assertEqual(scope["type"], "choice")
-        self.assertEqual(scope["options"], ["all", "validate", "ipad-ui", "ui-shard-2", "combined"])
+        self.assertEqual(scope["options"], ["all", "validate", "ipad-ui", "ui-shard-0", "ui-shard-1", "ui-shard-2", "combined"])
         self.assertEqual(scope["default"], "all")
-        for job, label in [("validate","validate"), ("ipad-ui","ipad-ui"), ("ui-shard","ui-shard-2")]:
+        for job, label in [("validate","validate"), ("ipad-ui","ipad-ui")]:
             self.assertEqual(self.jobs[job]["if"],
                              "${{ !inputs.intel_missing || inputs.intel_job == 'all' || inputs.intel_job == 'combined' || inputs.intel_job == '" + label + "' }}")
+        self.assertEqual(self.jobs["ui-shard"]["if"],
+                         "${{ !inputs.intel_missing || inputs.intel_job == 'all' || inputs.intel_job == 'combined' || startsWith(inputs.intel_job, 'ui-shard-') }}")
         self.assertEqual(self.jobs["ipad-ui"]["timeout-minutes"], "${{ inputs.intel_missing && 180 || 120 }}")
 
     def test_mac_jobs_fit_the_account_limit_of_five(self):
         macs = [name for name, job in self.jobs.items() if "macos-" in job["runs-on"]]
         self.assertCountEqual(macs, ["validate", "ui-shard", "ipad-ui"])
         limit = self.jobs["ui-shard"]["strategy"]["max-parallel"]
-        self.assertEqual(limit, "${{ inputs.intel_missing && inputs.intel_job == 'ui-shard-2' && 4 || 3 }}")
+        self.assertEqual(limit, "${{ inputs.intel_missing && startsWith(inputs.intel_job, 'ui-shard-') && 4 || 3 }}")
         retry, normal = map(int, re.search(r"&& (\d+) \|\| (\d+)", limit).groups())
         self.assertLessEqual(len(macs) - 1 + normal, 5)
         self.assertLessEqual(retry, 5)
