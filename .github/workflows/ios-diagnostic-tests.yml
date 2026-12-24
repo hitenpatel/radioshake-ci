@@ -44,7 +44,8 @@ jobs:
   diagnostic:
     name: diagnostic
     runs-on: ${{ inputs.intel && 'macos-26-intel' || 'macos-26' }}
-    timeout-minutes: 90
+    # A cold Intel build took 75 minutes before XCTest started in run 51464582845.
+    timeout-minutes: ${{ inputs.intel && 180 || 90 }}
     steps:
       - name: Check out trusted CI scripts
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -97,6 +98,8 @@ jobs:
           distribution: temurin
           java-version: '21'
       - name: Build and test one class
+        # Leave time for encrypted evidence and simulator cleanup on Intel.
+        timeout-minutes: ${{ inputs.intel && 160 || 90 }}
         run: |
           set -uo pipefail
           stage() {
