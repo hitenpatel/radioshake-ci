@@ -30,6 +30,19 @@ class MaestroWorkflow(unittest.TestCase):
         commands = "\n".join(s.get("run", "") for s in self.steps)
         self.assertEqual(commands.count('export PATH="$BREW_BIN:/usr/bin:/bin:/usr/sbin:/sbin"'), 2)
 
+    def test_focused_recheck_is_manual_and_never_publishes_a_full_pass(self):
+        workflow = yaml.safe_load(self.workflow.read_text())
+        option = workflow.get("on", workflow.get(True))["workflow_dispatch"]["inputs"]["flow_ids"]
+        self.assertEqual(option["default"], "")
+        run, = [step for step in self.steps if step.get("id") == "run"]
+        self.assertEqual(run["env"]["FLOW_IDS"], "${{ inputs.flow_ids }}")
+        self.assertIn('if [ -n "$FLOW_IDS" ]; then set -- --flow-ids="$FLOW_IDS"; fi', run["run"])
+        self.assertIn('maestro_runner.py "$@"', run["run"])
+        self.assertNotIn("inputs.flow_ids", run["run"])
+        publish, = [step for step in self.steps if "/v1/runs" in step.get("run", "")]
+        self.assertIn("inputs.flow_ids != '' ||", publish["env"]["INCOMPLETE"])
+        self.assertIn("partial", workflow["jobs"]["ios-maestro"]["name"])
+
     def test_build_identity_and_evidence(self):
         commands = "\n".join(s.get("run", "") for s in self.steps)
         self.assertIn("ios_maestro.py before", commands)

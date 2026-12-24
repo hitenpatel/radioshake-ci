@@ -16,6 +16,10 @@ on:
         type: string
         required: false
         default: ''
+      flow_ids:
+        description: 'Optional comma-separated failed flow IDs. A filtered run is always incomplete on the dashboard.'
+        type: string
+        default: ''
       intel:
         description: Use a standard Intel runner for refs with the iosX64 framework
         type: boolean
@@ -51,7 +55,7 @@ env:
 
 jobs:
   ios-maestro:
-    name: ios-maestro (${{ inputs.device || 'iPhone 17' }})
+    name: ios-maestro${{ inputs.flow_ids != '' && '-partial' || '' }} (${{ inputs.device || 'iPhone 17' }})
     runs-on: ${{ inputs.intel && 'macos-26-intel' || 'macos-26' }}
     env:
       BREW_BIN: ${{ inputs.intel && '/usr/local/bin' || '/opt/homebrew/bin' }}
@@ -175,6 +179,7 @@ jobs:
       - name: Run iOS Maestro suite
         id: run
         env:
+          FLOW_IDS: ${{ inputs.flow_ids }}
           IOS_MAESTRO_BUILD_MANIFEST: /tmp/ios-maestro-out/build-manifest.json
           UDID: ${{ steps.sim.outputs.udid }}
           APP_PATH: ${{ steps.build.outputs.app_path }}
@@ -198,7 +203,9 @@ jobs:
           done
           kill -0 "$SERVER_PID"
           curl -fsS http://127.0.0.1:38764/health >/dev/null
-          python3 src/ci/ios/maestro_runner.py \
+          set --
+          if [ -n "$FLOW_IDS" ]; then set -- --flow-ids="$FLOW_IDS"; fi
+          python3 src/ci/ios/maestro_runner.py "$@" \
             --udid "$UDID" \
             --app "$APP_PATH" \
             --app-id "$APP_ID" \
@@ -259,7 +266,7 @@ jobs:
           COMMIT_SHA: ${{ steps.clone.outputs.sha || 'unknown' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           SUITE_ID: ${{ inputs.suite_id || format('ios-{0}-{1}', github.run_id, github.run_attempt) }}
-          INCOMPLETE: ${{ steps.collect.outcome != 'success' || steps.upload.outcome != 'success' }}
+          INCOMPLETE: ${{ inputs.flow_ids != '' || steps.collect.outcome != 'success' || steps.upload.outcome != 'success' }}
         run: |
           set -euo pipefail
           test -n "$E2E_INGEST_URL"
