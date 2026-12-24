@@ -55,7 +55,8 @@ jobs:
     runs-on: ${{ inputs.intel && 'macos-26-intel' || 'macos-26' }}
     env:
       BREW_BIN: ${{ inputs.intel && '/usr/local/bin' || '/opt/homebrew/bin' }}
-    timeout-minutes: 90
+    # Intel needs a cold XCFramework build and up to 5 minutes to start each iOS driver.
+    timeout-minutes: ${{ inputs.intel && 180 || 90 }}
     steps:
       - name: Check out trusted CI helpers
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683

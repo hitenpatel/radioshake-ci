@@ -25,6 +25,7 @@ class MaestroWorkflow(unittest.TestCase):
         self.assertIs(intel["default"], False)
         job = workflow["jobs"]["ios-maestro"]
         self.assertEqual(job["runs-on"], "${{ inputs.intel && 'macos-26-intel' || 'macos-26' }}")
+        self.assertEqual(job["timeout-minutes"], "${{ inputs.intel && 180 || 90 }}")
         self.assertEqual(job["env"]["BREW_BIN"], "${{ inputs.intel && '/usr/local/bin' || '/opt/homebrew/bin' }}")
         commands = "\n".join(s.get("run", "") for s in self.steps)
         self.assertEqual(commands.count('export PATH="$BREW_BIN:/usr/bin:/bin:/usr/sbin:/sbin"'), 2)
