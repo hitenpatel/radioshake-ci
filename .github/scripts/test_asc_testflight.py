@@ -403,6 +403,12 @@ class GateTests(unittest.TestCase):
             compare or {"status": "ahead"},
             [{"name": "validate", "conclusion": "success"}] if jobs is None else jobs, log, "o/r", SHA_A)
 
+    def test_combined_intel_job_does_not_replace_release_validation(self):
+        names = ["resolve", "validate-intel-combined", "jvm-regression", "ipad-ui", "report-status"]
+        names.extend(f"ui-shard-{i}-part-{p}" for i in range(3) for p in range(4))
+        jobs = [{"name": name, "conclusion": "success"} for name in names]
+        self.assertTrue(self.validate(f"{TS}Cloned main at {SHA_A}\n", jobs=jobs))
+
     def test_intel_partial_validation_cannot_authorise_release(self):
         jobs = [{"name": name, "conclusion": "success"} for name in
                 ("resolve", "validate-intel-partial", "ui-shard-2", "ipad-ui")]

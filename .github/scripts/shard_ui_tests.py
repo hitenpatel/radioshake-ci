@@ -8,6 +8,9 @@ their own nightly workflow), sorts them and assigns them greedily, heaviest firs
 the shard with the smallest load relative to its capacity. Weight is the measured seconds per class
 from ui_test_weights.json when present, otherwise the method count times a default per-method cost.
 
+--parts and --part subdivide just the selected shard by whole test classes. The default
+is one part, preserving the original three-way distribution and all exclusions.
+
 Every invocation recomputes the full partition and fails (exit 1, ::error::) if it is not an exact
 partition of the discovered classes (a class missing or in two shards), or if the requested shard is
 empty. Class names are validated as Swift identifiers before they reach a command line.
@@ -146,6 +149,8 @@ def main(argv=None):
     p.add_argument("--ui-dir", required=True)
     p.add_argument("--shards", type=int, required=True)
     p.add_argument("--index", type=int, required=True)
+    p.add_argument("--parts", type=int, default=1)
+    p.add_argument("--part", type=int, default=0)
     p.add_argument("--capacities", default="")
     p.add_argument("--weights", default="")
     p.add_argument("--bundle", default="RadioShakeUITests")
@@ -163,9 +168,16 @@ def main(argv=None):
         classes = discover(a.ui_dir, exclude)
         shards, load = split(classes, _parse_capacities(a.capacities, a.shards), weights)
         verify_partition(classes, shards)
-        mine = shards[a.index]
-        if not mine:
+        original = {cls: classes[cls] for cls in shards[a.index]}
+        if not original:
             raise ShardError(f"shard {a.index} has no test classes")
+        if not 0 <= a.part < a.parts <= len(original):
+            raise ShardError(f"invalid part {a.part} of {a.parts} for {len(original)} classes")
+        parts, _ = split(original, [1.0] * a.parts, weights)
+        verify_partition(original, parts)
+        if not all(parts):
+            raise ShardError(f"empty part in shard {a.index}")
+        mine = parts[a.part]
     except (ShardError, OSError, ValueError) as e:
         print(f"::error::{e}")
         return 1
@@ -173,6 +185,9 @@ def main(argv=None):
     print(f"Discovered {len(classes)} UI test classes, {total} test methods; excluded: {', '.join(exclude) or '(none)'}")
     for i, group in enumerate(shards):
         print(f"shard {i}: {len(group)} classes, {sum(classes[c] for c in group)} methods, est {load[i]:.0f}s")
+    if a.parts > 1:
+        print(f"part {a.part} of indices 0..{a.parts - 1}: {len(mine)} of {len(original)} classes, "
+              f"{sum(classes[c] for c in mine)} methods. Exact split verified.")
     print(f"shard {a.index} classes: {', '.join(mine)}")
     with open(a.out, "w", encoding="utf-8") as fh:
         fh.write("".join(f"-only-testing:{a.bundle}/{c}\n" for c in mine))

@@ -39,13 +39,13 @@ on:
         description: 'Expected HEAD SHA (leave empty to skip check)'
         default: ''
       intel_missing:
-        description: 'Partial Intel rerun for iosX64 refs, validate plus iPad and UI shard 2 only. No combined status.'
+        description: 'Standard Intel for iosX64 refs. Defaults to partial validation plus iPad and shard 2. Select combined below for the full suite.'
         type: boolean
         default: false
       intel_job:
-        description: 'Optional single job for Intel reruns only. Ignored on Apple Silicon.'
+        description: 'Intel only. all repeats the three missing jobs. combined requires a full SHA and includes JVM and all UI parts.'
         type: choice
-        options: [all, validate, ipad-ui, ui-shard-2]
+        options: [all, validate, ipad-ui, ui-shard-2, combined]
         default: all
       privacy_explain:
         description: 'TASK-14: print the functions that call each required-reason C API'
@@ -73,9 +73,8 @@ env:
   # Allow-list: intended Swift-facing symbols that MUST appear
   HEADER_ALLOW: 'IosSharedFacade|IosStation|IosCancellation|IosErrorCode|IosSharedFacadeTestFactory|IosRegionStatus|IosRegionKind'
 
-  # UI test classes are split across UI_SHARDS jobs by shard_ui_tests.py, all in the ui-shard
-  # matrix. GitHub runs at most 5 macOS jobs at once for this account: 3 shards + validate +
-  # ipad-ui use all 5, so a fourth shard would only queue.
+  # These are the original shards. Intel subdivides each into four parts under a concurrency
+  # limit of three, leaving room for validate and ipad-ui. A shard-only retry can run all four.
   UI_SHARDS: '3'
   UI_SHARD_CAPACITIES: '1,1,1'
 
@@ -97,6 +96,7 @@ jobs:
           HOST: ${{ secrets.FORGEJO_HOST }}
           TOKEN: ${{ secrets.FORGEJO_CLONE_TOKEN }}
           REF: ${{ inputs.ref || github.event.client_payload.ref || 'feat/task-7-ios-shared-framework' }}
+          INTEL_COMBINED: ${{ inputs.intel_missing && inputs.intel_job == 'combined' }}
           EXPECTED_SHA: ${{ inputs.sha || github.event.client_payload.sha || '' }}
         run: |
           set -euo pipefail
@@ -105,6 +105,10 @@ jobs:
           echo "::add-mask::$TOKEN"
           echo "::add-mask::$HOST"
           SHA="$EXPECTED_SHA"
+          if [[ "$INTEL_COMBINED" == true && ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::A combined Intel run requires an explicit full commit SHA"
+            exit 1
+          fi
           if [ -z "$SHA" ]; then
             OUT=$(git -c http.extraheader="AUTHORIZATION: basic $AUTH" \
               ls-remote "https://${HOST}/hiten/RadioShake.git" \
@@ -122,8 +126,8 @@ jobs:
           echo "Pinned commit for all jobs: ${SHA:-<branch tip per job>}"
 
   validate:
-    if: ${{ !inputs.intel_missing || inputs.intel_job == 'all' || inputs.intel_job == 'validate' }}
-    name: ${{ inputs.intel_missing && 'validate-intel-partial' || 'validate' }}
+    if: ${{ !inputs.intel_missing || inputs.intel_job == 'all' || inputs.intel_job == 'combined' || inputs.intel_job == 'validate' }}
+    name: ${{ inputs.intel_missing && (inputs.intel_job == 'combined' && 'validate-intel-combined' || 'validate-intel-partial') || 'validate' }}
     # TASK-141 AC #3: pin the runner image explicitly so Xcode / SDK / arch
     # cannot silently drift. Only explicit manual partial runs use Intel.
     needs: resolve
@@ -1216,7 +1220,7 @@ jobs:
   # JVM, Android and Wear regression tests. They need no Mac, so they run on Linux and keep 13
   # minutes off `validate`. Only the clone step holds a token; nothing is uploaded.
   jvm-regression:
-    if: ${{ !inputs.intel_missing }}
+    if: ${{ !inputs.intel_missing || inputs.intel_job == 'combined' }}
     needs: resolve
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -1330,15 +1334,17 @@ jobs:
   # UI test shards 0..N-1. Same toolchain, clone and secret handling as `validate`
   # (steps below marked identical are compared by test_ci_workflow.py).
   ui-shard:
-    if: ${{ !inputs.intel_missing || inputs.intel_job == 'all' || inputs.intel_job == 'ui-shard-2' }}
-    name: ui-shard-${{ matrix.shard }}
+    if: ${{ !inputs.intel_missing || inputs.intel_job == 'all' || inputs.intel_job == 'combined' || inputs.intel_job == 'ui-shard-2' }}
+    name: ui-shard-${{ matrix.shard }}${{ inputs.intel_missing && format('-part-{0}', matrix.part) || '' }}
     needs: resolve
     runs-on: ${{ inputs.intel_missing && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 180  # 2026-11-11: the UI suite outgrew 120 on contended runners
     strategy:
       fail-fast: false
+      max-parallel: ${{ inputs.intel_missing && inputs.intel_job == 'ui-shard-2' && 4 || 3 }}
       matrix:
-        shard: ${{ fromJSON(inputs.intel_missing && '[2]' || '[0,1,2]') }}
+        shard: ${{ fromJSON(inputs.intel_missing && inputs.intel_job != 'combined' && '[2]' || '[0,1,2]') }}
+        part: ${{ fromJSON(inputs.intel_missing && '[0,1,2,3]' || '[0]') }}
     env:
       # The secret scan and the upload step both read this list.
       EVIDENCE_PATHS: |
@@ -1506,10 +1512,13 @@ jobs:
       - name: Select this shard's UI test classes
         env:
           SHARD: ${{ matrix.shard }}
+          PART: ${{ matrix.part }}
+          PARTS: ${{ inputs.intel_missing && '4' || '1' }}
         run: |
           set -euo pipefail
           python3 ci/.github/scripts/shard_ui_tests.py \
             --ui-dir src/ios/UITests/RadioShakeUITests \
+            --parts "$PARTS" --part "$PART" \
             --shards "$UI_SHARDS" --index "$SHARD" --capacities "$UI_SHARD_CAPACITIES" \
             --weights ci/.github/scripts/ui_test_weights.json \
             --out /tmp/ui-shard-args.txt | tee /tmp/ios-logs/ui-shard-classes.log
@@ -1741,7 +1750,7 @@ jobs:
         if: always() && steps.clone.outcome == 'success' && steps.secret_scan.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
-          name: ios-ui-shard-${{ matrix.shard }}-evidence
+          name: ios-ui-shard-${{ matrix.shard }}${{ inputs.intel_missing && format('-part-{0}', matrix.part) || '' }}-evidence
           retention-days: 30
           if-no-files-found: error
           # NEVER upload source, local.properties, gradle caches or app bundles
@@ -1751,7 +1760,7 @@ jobs:
   # On refs without IPadLayoutUITests.swift the guard step turns every later step off and the job
   # ends green with no work. The iPad classes are excluded from the shard split (shard_ui_tests.py).
   ipad-ui:
-    if: ${{ !inputs.intel_missing || inputs.intel_job == 'all' || inputs.intel_job == 'ipad-ui' }}
+    if: ${{ !inputs.intel_missing || inputs.intel_job == 'all' || inputs.intel_job == 'combined' || inputs.intel_job == 'ipad-ui' }}
     needs: resolve
     runs-on: ${{ inputs.intel_missing && 'macos-26-intel' || 'macos-26' }}
     # The Intel iPad job in 51477662365 hit two hours during cleanup after the artifact upload.
@@ -2236,8 +2245,8 @@ jobs:
   # callback was the penultimate step inside `validate`, a later
   # artifact-upload failure could never influence the posted state.
   report-status:
-    needs: [validate, jvm-regression, ui-shard, ipad-ui]
-    if: always() && !inputs.intel_missing
+    needs: [resolve, validate, jvm-regression, ui-shard, ipad-ui]
+    if: always() && (!inputs.intel_missing || (inputs.intel_job == 'combined' && needs.resolve.result == 'success'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -2248,6 +2257,7 @@ jobs:
           STATUS_TOKEN: ${{ secrets.FORGEJO_STATUS_TOKEN }}
           HEAD_SHA: ${{ needs.validate.outputs.head_sha || github.event.client_payload.sha || inputs.sha || '' }}
           VALIDATE_RESULT: ${{ needs.validate.result }}
+          STATUS_CONTEXT: ${{ inputs.intel_missing && 'github/ios-validate-intel' || 'github/ios-validate' }}
           SHARDS_RESULT: ${{ needs.ui-shard.result }}
           IPAD_RESULT: ${{ needs.ipad-ui.result }}
           JVM_RESULT: ${{ needs.jvm-regression.result }}
@@ -2278,7 +2288,7 @@ jobs:
               -H "Authorization: token $STATUS_TOKEN" \
               -H "Content-Type: application/json" \
               "https://${HOST}/api/v1/repos/hiten/RadioShake/statuses/${HEAD_SHA}" \
-              -d "{\"state\":\"${STATE}\",\"target_url\":\"${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}\",\"description\":\"iOS shared framework validation (${RESULT})\",\"context\":\"github/ios-validate\"}"; then
+              -d "{\"state\":\"${STATE}\",\"target_url\":\"${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}\",\"description\":\"iOS shared framework validation (${RESULT})\",\"context\":\"$STATUS_CONTEXT\"}"; then
               POSTED=1
               break
             fi

@@ -46,7 +46,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_only_a_complete_run_can_have_a_job_named_validate(self):
         self.assertEqual(self.jobs["validate"]["name"],
-                         "${{ inputs.intel_missing && 'validate-intel-partial' || 'validate' }}")
+                         "${{ inputs.intel_missing && (inputs.intel_job == 'combined' && 'validate-intel-combined' || 'validate-intel-partial') || 'validate' }}")
         for key, job in self.jobs.items():
             if key != "validate":
                 self.assertNotEqual(job.get("name", key), "validate")
@@ -116,13 +116,23 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(caps), n)
         indices = json.dumps(list(range(n)), separators=(",", ":"))
         self.assertEqual(self.jobs["ui-shard"]["strategy"]["matrix"]["shard"],
-                         "${{ fromJSON(inputs.intel_missing && '[2]' || '" + indices + "') }}")
-        self.assertFalse(self.jobs["ui-shard"]["strategy"]["fail-fast"])
+                         "${{ fromJSON(inputs.intel_missing && inputs.intel_job != 'combined' && '[2]' || '" + indices + "') }}")
+        strategy = self.jobs["ui-shard"]["strategy"]
+        self.assertFalse(strategy["fail-fast"])
+        self.assertEqual(strategy["matrix"]["part"], "${{ fromJSON(inputs.intel_missing && '[0,1,2,3]' || '[0]') }}")
+        job = self.jobs["ui-shard"]
+        selector = self.steps(job)["Select this shard's UI test classes"]
+        self.assertEqual(selector["env"]["PART"], "${{ matrix.part }}")
+        self.assertEqual(selector["env"]["PARTS"], "${{ inputs.intel_missing && '4' || '1' }}")
+        self.assertIn('--parts "$PARTS" --part "$PART"', selector["run"])
+        suffix = "${{ inputs.intel_missing && format('-part-{0}', matrix.part) || '' }}"
+        self.assertEqual(job['name'], 'ui-shard-${{ matrix.shard }}'+suffix)
+        self.assertEqual(self.steps(job)["Upload artifacts"]["with"]["name"], 'ios-'+job['name']+'-evidence')
 
     def test_report_status_needs_every_test_job_and_requires_all_success(self):
         rs = self.jobs["report-status"]
-        self.assertEqual(sorted(rs["needs"]), ["ipad-ui", "jvm-regression", "ui-shard", "validate"])
-        self.assertEqual(rs["if"], "always() && !inputs.intel_missing")
+        self.assertEqual(sorted(rs["needs"]), ["ipad-ui", "jvm-regression", "resolve", "ui-shard", "validate"])
+        self.assertEqual(rs["if"], "always() && (!inputs.intel_missing || (inputs.intel_job == 'combined' && needs.resolve.result == 'success'))")
         run = self.steps(rs)["Post status to Forgejo"]["run"]
         self.assertIn('[ "$VALIDATE_RESULT" = "success" ] && [ "$SHARDS_RESULT" = "success" ] && [ "$IPAD_RESULT" = "success" ] && [ "$JVM_RESULT" = "success" ]', run)
         self.assertEqual(self.steps(rs)["Post status to Forgejo"]["env"]["IPAD_RESULT"], "${{ needs.ipad-ui.result }}")
@@ -166,11 +176,20 @@ class WorkflowTests(unittest.TestCase):
             if re.search(r"xcodebuild test\b", run):
                 self.assertEqual(name, VALIDATE_UNIT_STEP)
 
-    def test_intel_is_a_manual_partial_run_only(self):
+    def test_manual_intel_combined_requires_a_pin_and_does_not_change_the_release_gate(self):
         option = self.wf.get("on", self.wf.get(True))["workflow_dispatch"]["inputs"]["intel_missing"]
         self.assertEqual(option["type"], "boolean")
         self.assertIs(option["default"], False)
-        self.assertEqual(self.jobs["jvm-regression"]["if"], "${{ !inputs.intel_missing }}")
+        self.assertEqual(self.jobs["jvm-regression"]["if"], "${{ !inputs.intel_missing || inputs.intel_job == 'combined' }}")
+        pin = self.steps(self.jobs["resolve"])["Resolve the commit every job validates"]
+        self.assertEqual(pin["env"]["INTEL_COMBINED"], "${{ inputs.intel_missing && inputs.intel_job == 'combined' }}")
+        for sha, code in (("", 1), ("deadbeef", 1), ("a"*40, 0)):
+            with tempfile.TemporaryDirectory() as d:
+                result = subprocess.run(["bash","-c",pin["run"]], env=dict(os.environ, HOST="", TOKEN="", REF="main", EXPECTED_SHA=sha, INTEL_COMBINED="true", GITHUB_OUTPUT=os.path.join(d,"out")), capture_output=True)
+                self.assertEqual(result.returncode, code)
+        step = self.steps(self.jobs["report-status"])["Post status to Forgejo"]
+        self.assertEqual(step["env"]["STATUS_CONTEXT"], "${{ inputs.intel_missing && 'github/ios-validate-intel' || 'github/ios-validate' }}")
+        self.assertIn('$STATUS_CONTEXT', step['run'])
         for name in ("ui-shard", "validate", "ipad-ui"):
             job = self.jobs[name]
             self.assertEqual(job["runs-on"], "${{ inputs.intel_missing && 'macos-26-intel' || 'macos-26' }}")
@@ -188,17 +207,21 @@ class WorkflowTests(unittest.TestCase):
     def test_only_a_manual_intel_run_can_select_a_single_failed_job(self):
         scope = self.wf.get("on", self.wf.get(True))["workflow_dispatch"]["inputs"]["intel_job"]
         self.assertEqual(scope["type"], "choice")
-        self.assertEqual(scope["options"], ["all", "validate", "ipad-ui", "ui-shard-2"])
+        self.assertEqual(scope["options"], ["all", "validate", "ipad-ui", "ui-shard-2", "combined"])
         self.assertEqual(scope["default"], "all")
         for job, label in [("validate","validate"), ("ipad-ui","ipad-ui"), ("ui-shard","ui-shard-2")]:
             self.assertEqual(self.jobs[job]["if"],
-                             "${{ !inputs.intel_missing || inputs.intel_job == 'all' || inputs.intel_job == '" + label + "' }}")
+                             "${{ !inputs.intel_missing || inputs.intel_job == 'all' || inputs.intel_job == 'combined' || inputs.intel_job == '" + label + "' }}")
         self.assertEqual(self.jobs["ipad-ui"]["timeout-minutes"], "${{ inputs.intel_missing && 180 || 120 }}")
 
     def test_mac_jobs_fit_the_account_limit_of_five(self):
         macs = [name for name, job in self.jobs.items() if "macos-" in job["runs-on"]]
         self.assertCountEqual(macs, ["validate", "ui-shard", "ipad-ui"])
-        self.assertLessEqual(len(macs) - 1 + int(self.wf["env"]["UI_SHARDS"]), 5)
+        limit = self.jobs["ui-shard"]["strategy"]["max-parallel"]
+        self.assertEqual(limit, "${{ inputs.intel_missing && inputs.intel_job == 'ui-shard-2' && 4 || 3 }}")
+        retry, normal = map(int, re.search(r"&& (\d+) \|\| (\d+)", limit).groups())
+        self.assertLessEqual(len(macs) - 1 + normal, 5)
+        self.assertLessEqual(retry, 5)
 
     def test_regression_suite_runs_on_linux_only_and_holds_no_token_after_the_clone(self):
         job = self.jobs["jvm-regression"]

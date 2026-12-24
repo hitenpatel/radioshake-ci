@@ -17,6 +17,40 @@ def swift_class(name, n, base="XCTestCase", extra=""):
     return f"import XCTest\n\nfinal class {name}: {base} {{\n{methods}\n{extra}}}\n"
 
 
+class IntelPartsTests(unittest.TestCase):
+    def test_every_part_is_a_disjoint_subset_of_the_original_shard(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            path = os.path.join(tmp, "All.swift")
+            with open(path, "w") as out:
+                out.write("".join(swift_class(f"Sample{i}", i + 1) for i in range(25)))
+                for excluded in (*sh.DEFAULT_EXCLUDE, "A11yAuditBrowseUITests"):
+                    out.write(swift_class(excluded, 20))
+            all_parts = []
+            for index in range(3):
+                dest = os.path.join(tmp, "args")
+                args = ["--ui-dir", tmp, "--shards", "3", "--index", str(index), "--out", dest]
+                def selected(extra):
+                    self.assertEqual(sh.main(args + extra), 0)
+                    with open(dest) as result:
+                        return ran.selected_classes(result.read())
+                original = selected([])
+                parts = [selected(["--parts", "4", "--part", str(i)]) for i in range(4)]
+                self.assertTrue(all(parts))
+                self.assertCountEqual(original, [c for part in parts for c in part])
+                self.assertEqual(parts[1], selected(["--parts", "4", "--part", "1"]))
+                all_parts.extend(parts)
+            self.assertCountEqual([f"Sample{i}" for i in range(25)], [c for part in all_parts for c in part])
+
+    def test_invalid_or_empty_parts_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            with open(os.path.join(tmp, "One.swift"), "w") as out:
+                out.write(swift_class("OneClass", 3))
+            for count, number in ((0, 0), (1, -1), (2, 2), (2, 0), (2, 1)):
+                self.assertEqual(sh.main(["--ui-dir", tmp, "--shards", "1", "--index", "0",
+                                          "--parts", str(count), "--part", str(number),
+                                          "--out", os.path.join(tmp, "out")]), 1)
+
+
 class FakeTree:
     def __init__(self, files):
         self.tmp = tempfile.TemporaryDirectory()
