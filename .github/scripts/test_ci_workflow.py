@@ -185,6 +185,16 @@ class WorkflowTests(unittest.TestCase):
                      '-target "${SIM_ARCH}-apple-ios17.0-simulator"', 'ARCHS="$SIM_ARCH"', 'EXCLUDED_ARCHS="$SIM_EXCLUDE"'):
             self.assertIn(part, commands)
 
+    def test_only_a_manual_intel_run_can_select_a_single_failed_job(self):
+        scope = self.wf.get("on", self.wf.get(True))["workflow_dispatch"]["inputs"]["intel_job"]
+        self.assertEqual(scope["type"], "choice")
+        self.assertEqual(scope["options"], ["all", "validate", "ipad-ui", "ui-shard-2"])
+        self.assertEqual(scope["default"], "all")
+        for job, label in [("validate","validate"), ("ipad-ui","ipad-ui"), ("ui-shard","ui-shard-2")]:
+            self.assertEqual(self.jobs[job]["if"],
+                             "${{ !inputs.intel_missing || inputs.intel_job == 'all' || inputs.intel_job == '" + label + "' }}")
+        self.assertEqual(self.jobs["ipad-ui"]["timeout-minutes"], "${{ inputs.intel_missing && 180 || 120 }}")
+
     def test_mac_jobs_fit_the_account_limit_of_five(self):
         macs = [name for name, job in self.jobs.items() if "macos-" in job["runs-on"]]
         self.assertCountEqual(macs, ["validate", "ui-shard", "ipad-ui"])
