@@ -47,6 +47,10 @@ on:
         type: choice
         options: [all, validate, ipad-ui, ui-shard-2, combined]
         default: all
+      intel_parts:
+        description: 'Only with Intel ui-shard-2. Comma-separated failed parts from 0 to 3, or empty for every part.'
+        type: string
+        default: ''
       privacy_explain:
         description: 'TASK-14: print the functions that call each required-reason C API'
         type: boolean
@@ -89,7 +93,31 @@ jobs:
       contents: read
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
+      ui_parts: ${{ steps.parts.outputs.ui_parts }}
     steps:
+      - name: Select UI parts
+        id: parts
+        env:
+          INTEL: ${{ inputs.intel_missing }}
+          SCOPE: ${{ inputs.intel_job }}
+          REQUESTED: ${{ inputs.intel_parts }}
+        run: |
+          python3 - <<'PYTHON'
+          import json, os, re
+          intel = os.environ["INTEL"] == "true"
+          parts = [0, 1, 2, 3] if intel else [0]
+          requested = os.environ["REQUESTED"]
+          if requested:
+              if not intel or os.environ["SCOPE"] != "ui-shard-2":
+                  raise SystemExit("::error::Partial selection requires a manual Intel shard 2 retry")
+              if not re.fullmatch(r"[0-3](,[0-3]){0,3}", requested):
+                  raise SystemExit("::error::Expected comma-separated part numbers from 0 to 3")
+              parts = list(map(int, requested.split(",")))
+              if len(parts) != len(set(parts)):
+                  raise SystemExit("::error::Repeated part number")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              print("ui_parts=" + json.dumps(parts, separators=(",", ":")), file=f)
+          PYTHON
       - name: Resolve the commit every job validates
         id: resolve
         env:
@@ -129,7 +157,7 @@ jobs:
     if: ${{ !inputs.intel_missing || inputs.intel_job == 'all' || inputs.intel_job == 'combined' || inputs.intel_job == 'validate' }}
     name: ${{ inputs.intel_missing && (inputs.intel_job == 'combined' && 'validate-intel-combined' || 'validate-intel-partial') || 'validate' }}
     # TASK-141 AC #3: pin the runner image explicitly so Xcode / SDK / arch
-    # cannot silently drift. Only explicit manual partial runs use Intel.
+    # cannot silently drift. Only explicit manual runs use Intel.
     needs: resolve
     runs-on: ${{ inputs.intel_missing && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 180
@@ -1344,7 +1372,7 @@ jobs:
       max-parallel: ${{ inputs.intel_missing && inputs.intel_job == 'ui-shard-2' && 4 || 3 }}
       matrix:
         shard: ${{ fromJSON(inputs.intel_missing && inputs.intel_job != 'combined' && '[2]' || '[0,1,2]') }}
-        part: ${{ fromJSON(inputs.intel_missing && '[0,1,2,3]' || '[0]') }}
+        part: ${{ fromJSON(needs.resolve.outputs.ui_parts) }}
     env:
       # The secret scan and the upload step both read this list.
       EVIDENCE_PATHS: |

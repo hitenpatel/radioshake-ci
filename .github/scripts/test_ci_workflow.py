@@ -119,7 +119,8 @@ class WorkflowTests(unittest.TestCase):
                          "${{ fromJSON(inputs.intel_missing && inputs.intel_job != 'combined' && '[2]' || '" + indices + "') }}")
         strategy = self.jobs["ui-shard"]["strategy"]
         self.assertFalse(strategy["fail-fast"])
-        self.assertEqual(strategy["matrix"]["part"], "${{ fromJSON(inputs.intel_missing && '[0,1,2,3]' || '[0]') }}")
+        self.assertEqual(strategy["matrix"]["part"], "${{ fromJSON(needs.resolve.outputs.ui_parts) }}")
+        self.assertEqual(self.jobs["resolve"]["outputs"]["ui_parts"], "${{ steps.parts.outputs.ui_parts }}")
         job = self.jobs["ui-shard"]
         selector = self.steps(job)["Select this shard's UI test classes"]
         self.assertEqual(selector["env"]["PART"], "${{ matrix.part }}")
@@ -128,6 +129,35 @@ class WorkflowTests(unittest.TestCase):
         suffix = "${{ inputs.intel_missing && format('-part-{0}', matrix.part) || '' }}"
         self.assertEqual(job['name'], 'ui-shard-${{ matrix.shard }}'+suffix)
         self.assertEqual(self.steps(job)["Upload artifacts"]["with"]["name"], 'ios-'+job['name']+'-evidence')
+
+    def test_only_intel_shard_2_retry_can_request_parts(self):
+        step = self.steps(self.jobs["resolve"])["Select UI parts"]
+        self.assertEqual(step["id"], "parts")
+        self.assertEqual(step["env"], {"INTEL": "${{ inputs.intel_missing }}", "SCOPE": "${{ inputs.intel_job }}",
+                                       "REQUESTED": "${{ inputs.intel_parts }}"})
+        def run(intel, scope, requested, wanted):
+            with tempfile.TemporaryDirectory() as d:
+                out = os.path.join(d, "out")
+                p = subprocess.run(["bash","-c",step["run"]],capture_output=True,text=True,
+                                   env=dict(os.environ, GITHUB_OUTPUT=out, INTEL=intel, SCOPE=scope, REQUESTED=requested))
+                if wanted is None:
+                    self.assertNotEqual(p.returncode, 0)
+                    self.assertFalse(os.path.exists(out))
+                else:
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    with open(out) as f:
+                        self.assertEqual(f.read().strip(), "ui_parts="+json.dumps(wanted, separators=(",",":")))
+        run("", "", "", [0])
+        run("false", "all", "", [0])
+        for scope in ["all", "combined", "ui-shard-2"]:
+            run("true", scope, "", [0,1,2,3])
+        run("true", "ui-shard-2", "1,3", [1,3])
+        run("true", "ui-shard-2", "0", [0])
+        for scope in ["combined", "all", "validate", "ipad-ui"]:
+            run("true", scope, "2", None)
+        run("false", "ui-shard-2", "0", None)
+        for bad in ("0,0", "3,", "0,,1", "-1", "4", "2 3", "1;exit", "3\n"):
+            run("true", "ui-shard-2", bad, None)
 
     def test_report_status_needs_every_test_job_and_requires_all_success(self):
         rs = self.jobs["report-status"]
