@@ -1559,24 +1559,39 @@ jobs:
         working-directory: src/ios
         env:
           SHARD: ${{ matrix.shard }}
+          INTEL: ${{ inputs.intel_missing }}
         run: |
           set -euo pipefail
           ONLY=()
           while IFS= read -r arg; do ONLY+=("$arg"); done < /tmp/ui-shard-args.txt
           test "${#ONLY[@]}" -gt 0 || { echo "::error::empty -only-testing list for UI shard $SHARD"; exit 1; }
           mkdir -p /tmp/ios-logs
-          xcodebuild test \
-            -project RadioShake.xcodeproj \
-            -scheme RadioShake \
-            -configuration Debug \
-            -destination "platform=iOS Simulator,OS=${SIM_OS},name=iPhone 17" \
-            -derivedDataPath /tmp/derived-data \
-            -resultBundlePath "/tmp/ios-app-test-shard-${SHARD}.xcresult" \
-            "${ONLY[@]}" \
-            -skip-testing:RadioShakeUITests/ScreenshotTourUITests \
-            -skip-testing:RadioShakeUITests/StoreScreenshotsUITests \
-            -retry-tests-on-failure -test-iterations 2 \
-            CODE_SIGNING_ALLOWED=NO 2>&1 | tee /tmp/ios-logs/xctest.log
+          run_ui_shard() {
+            xcodebuild test \
+              -project RadioShake.xcodeproj \
+              -scheme RadioShake \
+              -configuration Debug \
+              -destination "platform=iOS Simulator,OS=${SIM_OS},name=iPhone 17" \
+              -derivedDataPath /tmp/derived-data \
+              -resultBundlePath "/tmp/ios-app-test-shard-${SHARD}.xcresult" \
+              "${ONLY[@]}" \
+              -skip-testing:RadioShakeUITests/ScreenshotTourUITests \
+              -skip-testing:RadioShakeUITests/StoreScreenshotsUITests \
+              -retry-tests-on-failure -test-iterations 2 \
+              CODE_SIGNING_ALLOWED=NO
+          }
+          if run_ui_shard 2>&1 | tee /tmp/ios-logs/xctest.log; then
+            exit 0
+          else
+            result=("${PIPESTATUS[@]}")
+          fi
+          # Intel sometimes fails to start XCTest itself. Never repeat a started case here.
+          if [[ "$INTEL" != true || "${result[0]}" != 65 || "${result[1]}" != 0 ]]; then exit 1; fi
+          python3 "$GITHUB_WORKSPACE/ci/.github/scripts/ax_startup_timeout.py" /tmp/ios-logs/xctest.log
+          echo "::warning::XCTest accessibility startup timed out before any case. Retrying the same shard once."
+          mv /tmp/ios-logs/xctest.log /tmp/ios-logs/xctest-startup.log
+          mv "/tmp/ios-app-test-shard-${SHARD}.xcresult" "$RUNNER_TEMP/ax-startup.xcresult"
+          run_ui_shard 2>&1 | tee /tmp/ios-logs/xctest.log
 
       - name: Report UI tests that needed a retry
         if: always()

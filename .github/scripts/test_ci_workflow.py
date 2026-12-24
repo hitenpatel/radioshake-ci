@@ -174,6 +174,53 @@ class WorkflowTests(unittest.TestCase):
             self.assertTrue(env["EXPECTED_SHA"].startswith("${{ needs.resolve.outputs.sha"), job)
             self.assertIn("resolve", self.jobs[job]["needs"])
 
+    def test_intel_ax_boot_retry_never_restarts_an_executed_test(self):
+        from pathlib import Path
+        step = self.steps(self.jobs["ui-shard"])[SHARD_UI_STEP]
+        self.assertEqual(step["env"]["INTEL"], "${{ inputs.intel_missing }}")
+
+        def run(reason, *, intel="true", first="", code=65, second=0, retry=False):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root/"ui-shard-args.txt").write_text("-only-testing:RadioShakeUITests/BrowseUITests\n")
+                (root/"failure").write_text(
+                    first + "Testing failed:\n\tRadioShakeUITests-Runner (12) encountered an error "
+                    "(The test runner failed to initialize for UI testing. (Underlying Error: " + reason +
+                    "))\n\n** TEST FAILED **\n\nTesting started\n")
+                stub = root/"xcodebuild"
+                stub.write_text("""#!/bin/bash
+echo "$*" >> calls
+mkdir ios-app-test-shard-2.xcresult || exit 42
+if [[ -e repeated ]]; then echo final; exit "$SECOND"; fi
+touch repeated
+cat failure
+exit "$CODE"
+""")
+                stub.chmod(0o700)
+                command = step["run"].replace("/tmp/", tmp+"/")
+                env = dict(os.environ, PATH=tmp+":"+os.environ["PATH"], SHARD="2", SIM_OS="26.5",
+                           INTEL=intel, RUNNER_TEMP=tmp, GITHUB_WORKSPACE=tmp, CODE=str(code), SECOND=str(second))
+                (root/"ci").symlink_to(ROOT)
+                proc = subprocess.run(["bash", "-c", command], cwd=tmp, env=env, capture_output=True, text=True)
+                calls = (root/"calls").read_text().splitlines()
+                self.assertIn("-only-testing:RadioShakeUITests/BrowseUITests", calls[0])
+                self.assertEqual(calls, [calls[0]]*(2 if retry else 1), proc.stderr)
+                self.assertEqual(proc.returncode == 0, retry and second == 0, proc.stderr)
+                if retry:
+                    self.assertIn(reason, (root/"ios-logs/xctest-startup.log").read_text())
+                    self.assertEqual((root/"ios-logs/xctest.log").read_text(), "final\n")
+
+        ax = "Timed out waiting for AX loaded notification"
+        run(ax, retry=True)
+        run("Timed out while loading Accessibility.", retry=True)
+        run(ax, retry=True, second=65)
+        run(ax, intel="false")
+        run(ax, code=1)
+        run("Some other failure")
+        run(ax, first="Test Case '-[RadioShakeUITests.BrowseUITests test_a]' started.\n")
+        run(ax, first="Test suite 'BrowseUITests' started on 'iPhone 17'\n")
+        run(ax, first="error: other build failure\n")
+
     def test_shard_logs_and_uploads_are_scoped(self):
         shard = self.jobs["ui-shard"]
         paths = shard["env"]["EVIDENCE_PATHS"].splitlines()
