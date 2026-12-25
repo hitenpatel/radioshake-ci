@@ -35,6 +35,7 @@ on:
           - auto-instrumentation
           - i18n
           - tv
+          - wear
         default: tier1-smoke
       ref:
         description: Source ref to clone (Forgejo branch or tag)
@@ -86,6 +87,7 @@ jobs:
       NIGHTLY: ${{ github.event_name == 'schedule' || (github.event_name == 'repository_dispatch' && github.event.action == 'radioshake-nightly') }}
     outputs:
       should_skip: ${{ steps.gate.outputs.should_skip }}
+      source_sha: ${{ steps.pin.outputs.source_sha }}
     steps:
       - name: Evaluate skip condition
         id: gate
@@ -121,6 +123,7 @@ jobs:
             2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin)['commit']['id'])" \
             2>/dev/null) || fail_open "Forgejo HEAD lookup"
           export FORGEJO_HEAD
+          echo "source_sha=$FORGEJO_HEAD" >> "$GITHUB_OUTPUT"
           echo "Forgejo HEAD: $FORGEJO_HEAD"
 
           # Query dashboard for recent suites.
@@ -164,6 +167,36 @@ jobs:
             echo "::notice::Running nightly — suite not yet complete or HEAD changed"
           fi
 
+      # All watch jobs use one revision, even if the source branch moves mid-run.
+      # Reuse the nightly HEAD lookup. Manual runs may select a branch or a tag.
+      - name: Pin source for the Wear matrix and any accompanying phone run
+        id: pin
+        if: >-
+          steps.gate.outputs.should_skip != 'true' &&
+          (env.NIGHTLY == 'true' || inputs.tier == 'nightly' || inputs.tier == 'wear')
+        env:
+          HOST: ${{ secrets.FORGEJO_HOST }}
+          TOKEN: ${{ secrets.FORGEJO_CLONE_TOKEN }}
+          REF: ${{ inputs.ref || 'main' }}
+          FORGEJO_HEAD: ${{ steps.gate.outputs.source_sha }}
+        run: |
+          set -eu
+          sha=$FORGEJO_HEAD
+          if [ -z "$sha" ]; then
+            git check-ref-format "refs/heads/$REF"
+            AUTH=$(printf 'oauth2:%s' "$TOKEN" | base64 -w0)
+            echo "::add-mask::$AUTH"
+            refs=$(git -c http.extraheader="AUTHORIZATION: basic $AUTH" ls-remote --exit-code \
+              "https://${HOST}/hiten/RadioShake.git" "refs/heads/$REF" "refs/tags/$REF" "refs/tags/$REF^{}")
+            sha=$(awk -v ref="$REF" '
+              $2 == "refs/heads/" ref {branch=$1}
+              $2 == "refs/tags/" ref {tag=$1}
+              $2 == "refs/tags/" ref "^{}" {peeled=$1}
+              END {print branch ? branch : (peeled ? peeled : tag)}' <<< "$refs")
+          fi
+          [[ "$sha" =~ ^[a-f0-9]{40}$ ]] || { echo "::error::Could not pin source revision"; exit 1; }
+          echo "source_sha=$sha" >> "$GITHUB_OUTPUT"
+
   # ──────────────────────────────────────────────────────────────────────────
   # Main E2E job
   # ──────────────────────────────────────────────────────────────────────────
@@ -171,8 +204,8 @@ jobs:
     needs: [skip-gate]
     # Run unless the skip-gate explicitly said to skip.
     # When skip-gate was bypassed (non-schedule event), its output is "false" → always runs.
-    # The TV tier runs in its own job (`tv`, below) on a TV emulator.
-    if: needs.skip-gate.outputs.should_skip != 'true' && inputs.tier != 'tv'
+    # TV and Wear have their own emulators. A manual Wear run skips the phone.
+    if: needs.skip-gate.outputs.should_skip != 'true' && inputs.tier != 'tv' && inputs.tier != 'wear'
     runs-on: ubuntu-latest
     # 210 min for full nightly set (cron, repository_dispatch, or manual nightly tier); raised from 150 on 2026-12-14 (RAD-249: suite reached 150 with the new consent flows).
     # 120 min for manual single-tier dispatches (tier2-features passed 90 min at 49 flows, 2026-12-04).
@@ -211,6 +244,7 @@ jobs:
           TOKEN: ${{ secrets.FORGEJO_CLONE_TOKEN }}
           REF: ${{ github.event_name == 'repository_dispatch' && 'main' || inputs.ref || 'main' }}
           WANTED_SHA: ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.sha || '' }}
+          PINNED_SHA: ${{ needs.skip-gate.outputs.source_sha }}
         run: |
           set -eu
           AUTH=$(printf 'oauth2:%s' "$TOKEN" | base64 -w0)
@@ -221,6 +255,11 @@ jobs:
             git -c http.extraheader="AUTHORIZATION: basic $AUTH" \
               clone --depth 1 --branch "$REF" "https://${HOST}/hiten/RadioShake.git" src
             ACTUAL_SHA=$(git -C src rev-parse HEAD)
+            if [ -n "$PINNED_SHA" ] && [ "$ACTUAL_SHA" != "$PINNED_SHA" ]; then
+              git -C src -c http.extraheader="AUTHORIZATION: basic $AUTH" fetch --depth 1 origin "$PINNED_SHA"
+              git -C src checkout -q --detach "$PINNED_SHA"
+              ACTUAL_SHA=$(git -C src rev-parse HEAD)
+            fi
           }
 
           # Deepens the already-cloned src's history and checks whether WANTED_SHA
@@ -312,7 +351,7 @@ jobs:
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
           # Inject Podcast Index credentials so podcast-dependent Maestro flows can
           # authenticate via the proxy. Values come from repository secrets and are
-          # written through env vars (never inline ${{ secrets.* }} in run bodies).
+          # written through environment variables to keep credentials out of the script.
           printf 'podcastIndex.apiKey=%s\n' "$PODCAST_INDEX_API_KEY" >> local.properties
           printf 'podcastIndex.apiSecret=%s\n' "$PODCAST_INDEX_API_SECRET" >> local.properties
           # assembleDebugAndroidTest implies assembleDebug; both tasks run in one invocation.
@@ -563,8 +602,8 @@ jobs:
   # Runs always so a broken build/boot is never absent from the dashboard.
   # ──────────────────────────────────────────────────────────────────────────
   publish:
-    needs: [skip-gate, e2e]
-    if: always() && needs.skip-gate.outputs.should_skip != 'true' && inputs.tier != 'tv'
+    needs: [skip-gate, e2e, wear]
+    if: always() && needs.skip-gate.outputs.should_skip != 'true' && inputs.tier != 'tv' && inputs.tier != 'wear'
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -610,6 +649,7 @@ jobs:
           NIGHTLY: ${{ env.NIGHTLY }}
           DISPATCH_SHA: ${{ github.event.client_payload.sha }}
           SUITE_ID_INPUT: ${{ inputs.suite_id }}
+          MANUAL_TIER: ${{ inputs.tier }}
         run: |
           set -eu
 
@@ -654,7 +694,7 @@ jobs:
           # Fallback: if no tiers ran (build/boot failure), report a synthetic infra tier.
           # If the e2e job succeeded but no tier-results.json was found, that is an infra
           # bug — publish the synthetic record AND exit 1 so the run is visibly red.
-          MISSING_AFTER_SUCCESS=false
+          REPORT_ERROR=false
           if [ -z "$TIERS_JSON" ] || [ "$TIERS_JSON" = "[]" ]; then
             FAILED_STEP="build-or-boot-failed"
             if [ "$E2E_RESULT" = "failure" ]; then
@@ -663,11 +703,31 @@ jobs:
               FAILED_STEP="emulator-job-cancelled"
             elif [ "$E2E_RESULT" = "success" ]; then
               FAILED_STEP="tier-results-missing-after-success"
-              MISSING_AFTER_SUCCESS=true
+              REPORT_ERROR=true
               echo "::error::e2e job succeeded but tier-results.json was not found in the downloaded artifact — infra bug"
             fi
             # failed_flows must be a JSON array (API validates type=list).
             TIERS_JSON="[{\"name\":\"infra\",\"passed\":0,\"failed\":1,\"total\":1,\"failed_flows\":[\"${FAILED_STEP}\"]}]"
+          fi
+
+          # The parallel watch jobs produce one row each. A failed build or boot
+          # can leave no file, which must still appear as a failed dashboard tier.
+          if [ "$NIGHTLY" = true ] || [ "$MANUAL_TIER" = nightly ]; then
+            for name in wear-en-GB wear-en-US; do
+              if ! row=$(jq -sce --arg name "$name" \
+                'select(length == 1) | .[0] |
+                 select(length == 1 and .[0].name == $name and .[0].total == 1 and
+                  (.[0] | (.passed == 1 and .failed == 0 and .failed_flows == []) or
+                          (.passed == 0 and .failed == 1 and (.failed_flows | type) == "array" and
+                           (.failed_flows | length) == 1 and (.failed_flows[0] | type) == "string")))' \
+                "artifacts/$name.json"); then
+                echo "::error::Missing or invalid result for $name"
+                row=$(jq -cn --arg name "$name" \
+                  '[{name:$name,passed:0,failed:1,total:1,failed_flows:["MISSING_WEAR_RESULT"]}]')
+              fi
+              if jq -e '.[0].failed == 1' <<< "$row" >/dev/null; then REPORT_ERROR=true; fi
+              TIERS_JSON=$(jq -c --argjson row "$row" '. + $row' <<< "$TIERS_JSON")
+            done
           fi
 
           # Resolve commit message (fall back to "n/a" if e2e was skipped/failed before clone).
@@ -682,11 +742,109 @@ jobs:
           TIERS_JSON="$TIERS_JSON" \
             python3 src/ci/publish-results.py
 
-          # Fail loud: a green e2e run that produced no tier results is an infra bug.
-          if [ "$MISSING_AFTER_SUCCESS" = "true" ]; then
-            echo "::error::Publish succeeded but tier results were missing — exiting non-zero"
+          if [ "$REPORT_ERROR" = true ]; then
+            echo "::error::Published with missing tier results or failed Wear checks"
             exit 1
           fi
+
+  # RAD-50. Use the nightly bridge, its backup cron and manual full runs.
+  # A dedicated watch per locale keeps both modems independent of the phone.
+  wear:
+    needs: [skip-gate]
+    if: >-
+      needs.skip-gate.outputs.should_skip != 'true' &&
+      (github.event_name == 'schedule' ||
+      (github.event_name == 'repository_dispatch' && github.event.action == 'radioshake-nightly') ||
+      (github.event_name == 'workflow_dispatch' && (inputs.tier == 'nightly' || inputs.tier == 'wear')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        locale: [en-GB, en-US]
+    steps:
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+
+      - name: Clone source from private host
+        id: clone
+        env:
+          HOST: ${{ secrets.FORGEJO_HOST }}
+          TOKEN: ${{ secrets.FORGEJO_CLONE_TOKEN }}
+          PINNED_SHA: ${{ needs.skip-gate.outputs.source_sha }}
+        run: |
+          set -eu
+          [[ "$PINNED_SHA" =~ ^[a-f0-9]{40}$ ]] || { echo "::error::Missing source revision"; exit 1; }
+          AUTH=$(printf 'oauth2:%s' "$TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH"
+          git init -q src
+          git -C src -c http.extraheader="AUTHORIZATION: basic $AUTH" \
+            fetch --depth 1 "https://${HOST}/hiten/RadioShake.git" "$PINNED_SHA"
+          git -C src checkout -q --detach "$PINNED_SHA"
+          echo "Testing $(git -C src rev-parse HEAD)"
+          if grep -qi "AUTHORIZATION" src/.git/config; then exit 1; fi
+
+      - name: Check out CI scripts
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          path: ci
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Ensure Android SDK 36 components
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" "build-tools;36.0.0" > /dev/null
+
+      - name: Install Maestro 2.8.0
+        run: |
+          curl -fsSL --retry 2 -o maestro.zip \
+            https://github.com/mobile-dev-inc/Maestro/releases/download/cli-2.8.0/maestro.zip
+          echo "b3e561161904fb391875ca5834d5b22cf0b01c052dd1b408ad83e30d8f8951b3  maestro.zip" | sha256sum -c -
+          unzip -q maestro.zip
+          echo "$PWD/maestro/bin" >> "$GITHUB_PATH"
+
+      - name: Build debug watch APK
+        id: wear-build
+        working-directory: src
+        run: |
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
+          bash ../ci/.github/scripts/gradle-with-plugin-retry.sh :wear:assembleDebug
+
+      - name: Check the SIM-less watch
+        id: run-wear
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        env:
+          WEAR_LOCALE: ${{ matrix.locale }}
+        with:
+          api-level: 34
+          arch: x86_64
+          target: android-wear
+          profile: wearos_large_round
+          disable-animations: true
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -no-boot-anim
+          script: cd src && bash ci/wear-country-tier.sh
+
+      - name: Upload Wear results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: results-wear-${{ matrix.locale }}
+          path: |
+            src/wear-results/wear-*.json
+            src/wear-results/**/*.png
+          if-no-files-found: error
+          retention-days: 7
 
   # TV tier (feat/pro-sync-tv, TASK-300): RadioShake's TV app on a TV emulator.
   # Manual dispatch only (tier: tv); never on the schedule or repository_dispatch,
