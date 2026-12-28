@@ -28,8 +28,8 @@ on:
         default: 'main'
       build_matrix:
         description: >-
-          Also build the full AGP 9 variant matrix (app, wear and shared debug,
-          release and r8check) on JDK 21 (RAD-17).
+          Also build the full AGP 9 variant matrix (app and wear debug, release
+          and r8check; shared debug and release) on JDK 21 (RAD-17).
         type: boolean
         default: false
 
@@ -269,4 +269,4 @@ jobs:
             :wear:assembleRelease \
             :shared:assembleDebug \
             :shared:assembleRelease \
-            -PrsAppIdSuffix=.cicheck
+            -PrsAppIdSuffix=.posthogcheck
