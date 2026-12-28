@@ -264,6 +264,14 @@ jobs:
         run: |
           set -eu
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
+          # Wear release packaging needs a signing key. This one is made here and dies with the runner:
+          # nothing this job builds is uploaded or released.
+          test ! -e keystore/keystore.properties
+          mkdir -p keystore
+          keytool -genkeypair -keystore "$RUNNER_TEMP/throwaway.jks" -storepass throwaway -keypass throwaway \
+            -alias throwaway -keyalg RSA -keysize 2048 -validity 1 -dname 'CN=CI throwaway'
+          printf 'storeFile=%s\nstorePassword=throwaway\nkeyAlias=throwaway\nkeyPassword=throwaway\n' \
+            "$RUNNER_TEMP/throwaway.jks" > keystore/keystore.properties
           bash ../ci/.github/scripts/gradle-with-plugin-retry.sh \
             :app:assembleDebug \
             :app:assembleR8check \
