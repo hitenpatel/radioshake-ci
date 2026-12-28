@@ -53,6 +53,16 @@ on:
           demand (e.g. after a registry-auth fix or a stale pointer).
         type: boolean
         default: false
+      flow_filter:
+        description: >-
+          Optional space-separated flow basenames (e.g. "89-song-share.yaml")
+          to run only those flows within a manual single-tier dispatch.
+        default: ''
+      flow_repeat:
+        description: >-
+          Optional repeat count (1 to 10) for flow_filter runs. Ignored when
+          flow_filter is empty.
+        default: '1'
 
   repository_dispatch:
     # radioshake-main-check: push-to-main bridge (dispatched by pr-checks.yml's
@@ -411,6 +421,8 @@ jobs:
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         env:
           TIER: ${{ (github.event_name == 'schedule' || github.event_name == 'repository_dispatch') && 'nightly' || inputs.tier }}
+          FLOW_FILTER: ${{ github.event_name == 'workflow_dispatch' && inputs.flow_filter || '' }}
+          FLOW_REPEAT: ${{ github.event_name == 'workflow_dispatch' && inputs.flow_repeat || '1' }}
         with:
           api-level: 35
           arch: x86_64
