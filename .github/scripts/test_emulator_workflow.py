@@ -222,6 +222,7 @@ class EmulatorDiagnostics(unittest.TestCase):
             fake.write_text("#!/bin/sh\necho started; echo crashed >&2\n")
             fake.chmod(0o755)
             options = STEPS["run-tier"]["with"]["emulator-options"]
+            self.assertIn("-no-audio", options)
             # The pinned action passes these options to sh -c and backgrounds the process.
             live = subprocess.run(["sh", "-c", f"./emulator {options} & wait"], cwd=root, check=True,
                                   capture_output=True, text=True)

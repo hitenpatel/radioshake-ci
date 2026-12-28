@@ -420,7 +420,7 @@ jobs:
           # The pinned runner starts the emulator via sh -c. Capture both streams
           # from boot. Keep the live output on stderr for the action's invalid
           # parameter listener and save a copy outside the source checkout.
-          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -no-boot-anim -camera-back none 2>&1 | tee emulator-console.log >&2
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -no-audio -no-boot-anim -camera-back none 2>&1 | tee emulator-console.log >&2
           # The emulator runner executes each YAML line as a separate /usr/bin/sh -c
           # invocation, so a plain 'cd src' would not persist. Use a single-line script
           # that chains all commands in one shell process.
