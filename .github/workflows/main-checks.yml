@@ -102,6 +102,9 @@ jobs:
         run: |
           set -eu
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
+          trap 'rm -f ci-matrix.jks keystore.properties' EXIT
+          keytool -genkeypair -v -keystore ci-matrix.jks -storepass ci-matrix-pass -keypass ci-matrix-pass -alias ci-matrix -keyalg RSA -keysize 2048 -validity 1 -dname "CN=CI Matrix" >/dev/null 2>&1
+          printf 'storeFile=ci-matrix.jks\nstorePassword=ci-matrix-pass\nkeyAlias=ci-matrix\nkeyPassword=ci-matrix-pass\n' > keystore.properties
           bash ../ci/.github/scripts/gradle-with-plugin-retry.sh \
             :app:testDebugUnitTest \
             :shared:jvmTest \
