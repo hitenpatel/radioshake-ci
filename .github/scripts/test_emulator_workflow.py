@@ -247,5 +247,92 @@ class EmulatorDiagnostics(unittest.TestCase):
             self.assertIn("src/maestro-results/**", upload["with"]["path"])
 
 
+class Tier2Sharding(unittest.TestCase):
+    def test_shard2_routing_and_publish_merge(self):
+        pin = next(s for s in JOBS["skip-gate"]["steps"] if s.get("id") == "pin")
+        self.assertIn("inputs.tier == 'tier2-features'", pin["if"])
+        self.assertIn("inputs.flow_filter == ''", pin["if"])
+
+        shard2 = JOBS["e2e-tier2-shard2"]
+        self.assertEqual(shard2["needs"], ["skip-gate"])
+        self.assertIn("inputs.tier == 'tier2-features'", shard2["if"])
+        self.assertIn("inputs.flow_filter == ''", shard2["if"])
+        self.assertIn("e2e-tier2-shard2", JOBS["publish"]["needs"])
+        e2e_env = STEPS["run-tier"]["env"]
+        self.assertIn("inputs.flow_filter == ''", e2e_env["TIER2_SHARD"])
+        s2_steps = {s.get("id", s["name"]): s for s in shard2["steps"]}
+        self.assertEqual(s2_steps["run-tier"]["env"]["TIER2_SHARD"], "2")
+        self.assertEqual(s2_steps["run-tier"]["with"]["cores"], 4)
+        self.assertEqual(s2_steps["clone"]["env"]["PINNED_SHA"], "${{ needs.skip-gate.outputs.source_sha }}")
+
+        publish = next(s for s in JOBS["publish"]["steps"] if s["name"] == "Publish results to dashboard")
+
+        def run_publish(s1_text, s2_text, s1_result="success", s2_result="success"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "src/ci").mkdir(parents=True)
+                (root / "src/ci/publish-results.py").write_text(
+                    "import os; open('posted', 'w').write(os.environ['TIERS_JSON'])\n"
+                )
+                (root / "artifacts").mkdir()
+                if s1_text is not None:
+                    (root / "artifacts/tier-results.json").write_text(s1_text)
+                if s2_text is not None:
+                    (root / "artifacts/tier-results-shard2.json").write_text(s2_text)
+                res = subprocess.run(
+                    ["bash", "-e", "-c", publish["run"]], cwd=root,
+                    env=dict(PATH=os.environ["PATH"], NIGHTLY="false", MANUAL_TIER="tier2-features",
+                             E2E_RESULT=s1_result, E2E_SHARD2_RESULT=s2_result,
+                             COMMIT_MSG="offline", COMMIT_SHA="abc", RUN_URL="offline"),
+                    capture_output=True, text=True,
+                )
+                posted = json.loads((root / "posted").read_text()) if (root / "posted").exists() else None
+                return res.returncode, posted, res.stderr + res.stdout
+
+        s1_ok = json.dumps([{"name": "tier2-features", "passed": 37, "failed": 0, "total": 37, "failed_flows": []}])
+        s2_ok = json.dumps([{"name": "tier2-features", "passed": 36, "failed": 0, "total": 36, "failed_flows": []}])
+        rc, posted, out = run_publish(s1_ok, s2_ok)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(posted, [{"name": "tier2-features", "passed": 73, "failed": 0, "total": 73, "failed_flows": []}])
+
+        # Merge failures from both shards cleanly.
+        s1_fail = json.dumps([{"name": "tier2-features", "passed": 36, "failed": 1, "total": 37, "failed_flows": ["a.yaml"]}])
+        s2_fail = json.dumps([{"name": "tier2-features", "passed": 35, "failed": 1, "total": 36, "failed_flows": ["b.yaml"]}])
+        rc, posted, out = run_publish(s1_fail, s2_fail, s1_result="failure", s2_result="failure")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(posted, [{"name": "tier2-features", "passed": 71, "failed": 2, "total": 73, "failed_flows": ["a.yaml", "b.yaml"]}])
+
+        # Failed/cancelled shard with 0 recorded failures must record a synthetic failure and fail publish.
+        rc, posted, _ = run_publish(s1_ok, s2_ok, s1_result="success", s2_result="cancelled")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(posted, [{"name": "tier2-features", "passed": 73, "failed": 1, "total": 74, "failed_flows": ["SHARD2_JOB_CANCELLED"]}])
+
+        rc, posted, _ = run_publish(s1_fail, s2_ok, s1_result="failure", s2_result="failure")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(posted, [{"name": "tier2-features", "passed": 72, "failed": 2, "total": 74, "failed_flows": ["a.yaml", "SHARD2_JOB_FAILURE"]}])
+
+        rc, posted, _ = run_publish(s1_ok, s2_ok, s1_result="failure", s2_result="success")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(posted, [{"name": "tier2-features", "passed": 73, "failed": 1, "total": 74, "failed_flows": ["SHARD1_JOB_FAILURE"]}])
+
+        # Missing, empty, malformed, or inconsistent shard 2 must post MISSING_TIER2_SHARD_RESULT and fail publish.
+        inconsistent = json.dumps([{"name": "tier2-features", "passed": 0, "failed": 0, "total": 36, "failed_flows": []}])
+        negative = json.dumps([{"name": "tier2-features", "passed": -1, "failed": 2, "total": 1, "failed_flows": []}])
+        for bad_s2 in (None, "", "[]", "{bad json", inconsistent, negative):
+            rc, posted, _ = run_publish(s1_ok, bad_s2)
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(posted, [{"name": "tier2-features", "passed": 0, "failed": 1, "total": 1, "failed_flows": ["MISSING_TIER2_SHARD_RESULT"]}])
+
+        # Missing shard 1 must also fail publish.
+        rc, posted, _ = run_publish(None, s2_ok)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(posted, [{"name": "tier2-features", "passed": 0, "failed": 1, "total": 1, "failed_flows": ["MISSING_TIER2_SHARD_RESULT"]}])
+
+        # Filtered / non-sharded runs (shard 2 skipped) bypass merge.
+        rc, posted, out = run_publish(s1_ok, None, s2_result="skipped")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(posted, json.loads(s1_ok))
+
+
 if __name__ == "__main__":
     unittest.main()

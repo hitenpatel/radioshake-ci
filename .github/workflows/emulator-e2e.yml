@@ -177,13 +177,14 @@ jobs:
             echo "::notice::Running nightly — suite not yet complete or HEAD changed"
           fi
 
-      # All watch jobs use one revision, even if the source branch moves mid-run.
+      # Parallel watch and tier2-shard jobs must use one revision, even if the branch moves mid-run.
       # Reuse the nightly HEAD lookup. Manual runs may select a branch or a tag.
-      - name: Pin source for the Wear matrix and any accompanying phone run
+      - name: Pin source for parallel emulator/Wear jobs
         id: pin
         if: >-
           steps.gate.outputs.should_skip != 'true' &&
-          (env.NIGHTLY == 'true' || inputs.tier == 'nightly' || inputs.tier == 'wear')
+          (env.NIGHTLY == 'true' || inputs.tier == 'nightly' || inputs.tier == 'wear' ||
+          (github.event_name == 'workflow_dispatch' && inputs.tier == 'tier2-features' && inputs.flow_filter == ''))
         env:
           HOST: ${{ secrets.FORGEJO_HOST }}
           TOKEN: ${{ secrets.FORGEJO_CLONE_TOKEN }}
@@ -423,6 +424,7 @@ jobs:
           TIER: ${{ (github.event_name == 'schedule' || github.event_name == 'repository_dispatch') && 'nightly' || inputs.tier }}
           FLOW_FILTER: ${{ github.event_name == 'workflow_dispatch' && inputs.flow_filter || '' }}
           FLOW_REPEAT: ${{ github.event_name == 'workflow_dispatch' && inputs.flow_repeat || '1' }}
+          TIER2_SHARD: ${{ (github.event_name == 'workflow_dispatch' && inputs.tier == 'tier2-features' && inputs.flow_filter == '') && '1' || '' }}
         with:
           api-level: 35
           arch: x86_64
@@ -613,12 +615,135 @@ jobs:
             !src/maestro-results/r8check-logcat.txt
           if-no-files-found: warn
 
+  # RAD-119: parallel second half of manual full tier2-features runs (skipped when
+  # flow_filter is set or for any other tier/event). Shares PINNED_SHA with e2e.
+  e2e-tier2-shard2:
+    needs: [skip-gate]
+    if: >-
+      needs.skip-gate.outputs.should_skip != 'true' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.tier == 'tier2-features' &&
+      inputs.flow_filter == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+
+      - name: Clone source from private host
+        id: clone
+        env:
+          HOST: ${{ secrets.FORGEJO_HOST }}
+          TOKEN: ${{ secrets.FORGEJO_CLONE_TOKEN }}
+          PINNED_SHA: ${{ needs.skip-gate.outputs.source_sha }}
+        run: |
+          set -eu
+          [[ "$PINNED_SHA" =~ ^[a-f0-9]{40}$ ]] || { echo "::error::Missing source revision"; exit 1; }
+          AUTH=$(printf 'oauth2:%s' "$TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH"
+          git init -q src
+          git -C src -c http.extraheader="AUTHORIZATION: basic $AUTH" \
+            fetch --depth 1 "https://${HOST}/hiten/RadioShake.git" "$PINNED_SHA"
+          git -C src checkout -q --detach "$PINNED_SHA"
+          echo "Testing $(git -C src rev-parse HEAD)"
+          ! grep -rq "AUTHORIZATION" src/.git/config
+
+      - name: Check out CI scripts
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          path: ci
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Ensure Android SDK 36 components
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" "build-tools;36.0.0" > /dev/null
+
+      - name: Install Maestro (pinned)
+        env:
+          MAESTRO_VERSION: "2.8.0"
+        run: |
+          curl -fsSL "https://get.maestro.mobile.dev" | bash
+          echo "$HOME/.maestro/bin" >> "$GITHUB_PATH"
+          "$HOME/.maestro/bin/maestro" --version
+
+      - name: Build debug APK + androidTest APK
+        id: build
+        working-directory: src
+        env:
+          PODCAST_INDEX_API_KEY: ${{ secrets.PODCAST_INDEX_API_KEY }}
+          PODCAST_INDEX_API_SECRET: ${{ secrets.PODCAST_INDEX_API_SECRET }}
+        run: |
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
+          printf 'podcastIndex.apiKey=%s\n' "$PODCAST_INDEX_API_KEY" >> local.properties
+          printf 'podcastIndex.apiSecret=%s\n' "$PODCAST_INDEX_API_SECRET" >> local.properties
+          bash ../ci/.github/scripts/gradle-with-plugin-retry.sh :app:assembleDebug :app:assembleDebugAndroidTest
+          echo "apk_path=app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_OUTPUT"
+          echo "test_apk_path=app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Run tier2 shard 2 on emulator
+        id: run-tier
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        env:
+          TIER: tier2-features
+          TIER2_SHARD: '2'
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          cores: 4
+          disable-animations: true
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -no-audio -no-boot-anim -camera-back none 2>&1 | tee emulator-console.log >&2
+          script: >-
+            cd src &&
+            bash ci/emulator-tier.sh;
+            TIER_EXIT=$?;
+            echo "tier_exit=$TIER_EXIT" >> "$GITHUB_OUTPUT";
+            exit "$TIER_EXIT"
+
+      - name: Preserve emulator diagnostics
+        if: always() && steps.run-tier.outcome != 'skipped'
+        run: |
+          if [ -f emulator-console.log ] && [ ! -L emulator-console.log ]; then
+            mkdir -p src/maestro-results
+            tail -c 2097152 emulator-console.log > src/maestro-results/emulator-console.log
+          else
+            echo "::warning::Emulator console unavailable"
+          fi
+          if [ -f src/tier-results.json ]; then
+            mv src/tier-results.json src/tier-results-shard2.json
+          fi
+
+      - name: Upload results artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: results-tier2-features-shard2
+          path: |
+            ~/.maestro/tests/**
+            src/tier-results-shard2.json
+            src/maestro-results/**
+            !src/maestro-results/r8check-logcat.txt
+          if-no-files-found: warn
+
   # ──────────────────────────────────────────────────────────────────────────
   # Publish results to the E2E dashboard.
   # Runs always so a broken build/boot is never absent from the dashboard.
   # ──────────────────────────────────────────────────────────────────────────
   publish:
-    needs: [skip-gate, e2e, wear]
+    needs: [skip-gate, e2e, e2e-tier2-shard2, wear]
     if: always() && needs.skip-gate.outputs.should_skip != 'true' && inputs.tier != 'tv' && inputs.tier != 'wear'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -661,6 +786,7 @@ jobs:
           COMMIT_MSG: ${{ needs.e2e.outputs.commit_msg }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           E2E_RESULT: ${{ needs.e2e.result }}
+          E2E_SHARD2_RESULT: ${{ needs.e2e-tier2-shard2.result }}
           EVENT: ${{ github.event_name }}
           NIGHTLY: ${{ env.NIGHTLY }}
           DISPATCH_SHA: ${{ github.event.client_payload.sha }}
@@ -707,10 +833,53 @@ jobs:
             echo "::notice::tier-results.json resolved at: $TIER_FILE"
           fi
 
+          REPORT_ERROR=false
+          if [ "${E2E_SHARD2_RESULT:-skipped}" != "skipped" ]; then
+            SHARD2_FILE=$(find artifacts -name tier-results-shard2.json 2>/dev/null | head -1)
+            if [ -n "$TIER_FILE" ] && [ -n "$SHARD2_FILE" ] && merged=$(jq -ce -n \
+              --slurpfile s1 "$TIER_FILE" \
+              --slurpfile s2 "$SHARD2_FILE" \
+              --arg r1 "${E2E_RESULT:-unknown}" \
+              --arg r2 "${E2E_SHARD2_RESULT:-unknown}" '
+              def valid_shard:
+                (type == "array" and length == 1) and
+                (.[0] | type == "array" and length == 1) and
+                (.[0][0] |
+                  .name == "tier2-features" and
+                  (.passed | type == "number" and . >= 0 and floor == .) and
+                  (.failed | type == "number" and . >= 0 and floor == .) and
+                  (.total | type == "number" and . > 0 and floor == .) and
+                  (.passed + .failed == .total) and
+                  (.failed_flows | type == "array" and all(type == "string")));
+              select(($s1 | valid_shard) and ($s2 | valid_shard)) |
+              ($s1[0][0]) as $a | ($s2[0][0]) as $b |
+              (if ($r1 != "success" and $a.failed == 0) then ["SHARD1_JOB_" + ($r1 | ascii_upcase)] else [] end) as $e1 |
+              (if ($r2 != "success" and $b.failed == 0) then ["SHARD2_JOB_" + ($r2 | ascii_upcase)] else [] end) as $e2 |
+              ($e1 + $e2) as $extra |
+              [{
+                name: "tier2-features",
+                passed: ($a.passed + $b.passed),
+                failed: ($a.failed + $b.failed + ($extra | length)),
+                total: ($a.total + $b.total + ($extra | length)),
+                failed_flows: ($a.failed_flows + $b.failed_flows + $extra)
+              }]
+            ' 2>/dev/null); then
+              echo "::notice::Merged tier2-features shard 1 ($TIER_FILE) and shard 2 ($SHARD2_FILE)"
+              TIERS_JSON="$merged"
+              if jq -e '.[0].failed_flows | any(startswith("SHARD1_JOB_") or startswith("SHARD2_JOB_"))' <<< "$TIERS_JSON" >/dev/null; then
+                echo "::error::A tier2-features shard job ended unsuccessfully with 0 recorded failures"
+                REPORT_ERROR=true
+              fi
+            else
+              echo "::error::tier2-features shard 2 ran (${E2E_SHARD2_RESULT}) but shard results could not be validated/merged"
+              REPORT_ERROR=true
+              TIERS_JSON='[{"name":"tier2-features","passed":0,"failed":1,"total":1,"failed_flows":["MISSING_TIER2_SHARD_RESULT"]}]'
+            fi
+          fi
+
           # Fallback: if no tiers ran (build/boot failure), report a synthetic infra tier.
           # If the e2e job succeeded but no tier-results.json was found, that is an infra
           # bug — publish the synthetic record AND exit 1 so the run is visibly red.
-          REPORT_ERROR=false
           if [ -z "$TIERS_JSON" ] || [ "$TIERS_JSON" = "[]" ]; then
             FAILED_STEP="build-or-boot-failed"
             if [ "$E2E_RESULT" = "failure" ]; then
