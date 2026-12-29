@@ -560,3 +560,16 @@ class ProfileSelectionTests(unittest.TestCase):
         with mock.patch.object(audit, 'digest', return_value=reviewed):
             selected = audit.profile_for(self.root_with(b'synthetic source'))
         self.assertEqual(selected, dict(audit.PROFILE_5E, source_sha256=reviewed))
+
+    def test_source_only_fails_on_drift_and_a_missing_file_and_accepts_a_source_without_probes(self):
+        drifted = self.root_with(b'let x = stats.probe\n')
+        self.assertEqual(audit.main(['--source-only', '--source-root', drifted]), 1)
+        self.assertEqual(audit.main(['--source-only', '--source-root', self.root_with(b'let x = 1\n')]), 0)
+        self.assertEqual(audit.main(['--source-only', '--source-root', drifted + '/none']), 1)
+        self.assertEqual(audit.main(['--source-only']), 2)
+
+    def test_rad148_timed_capture_keeps_the_hls_probe_inventory_and_slots(self):
+        reviewed = 'c4c7f6be94d35604349ca0218e2ccb673a07844bf43d2b33a848c06e8e16be48'
+        with mock.patch.object(audit, 'digest', return_value=reviewed):
+            selected = audit.profile_for(self.root_with(b'synthetic source'))
+        self.assertEqual(selected, dict(audit.PROFILE_HLS, source_sha256=reviewed))

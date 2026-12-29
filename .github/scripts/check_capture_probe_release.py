@@ -37,7 +37,9 @@ PROFILE_5E = dict(PROFILE, source_sha256='14f5e730eb7c935604a8ffebd757819b2d2b6b
                   slots=PROFILE['slots'][:7] + [(612, 'func', PROFILE['slots'][7][2])])
 # RAD-92 (2d454043c) passes behindLive to the HLS sampler. No probe or slot changed.
 PROFILE_HLS = dict(PROFILE_5E, source_sha256='663a346737772011a7a07e44e583e9edc14cd97e1ec5d20d6b3ca0bd1ab9eac8')
-PROFILES = (PROFILE, PROFILE_5E, PROFILE_HLS)
+# RAD-148 (90a98d00a) adds one `#if DEBUG` test helper, debugCaptureTimedChunks, below every slot. No probe changed.
+PROFILE_TIMED = dict(PROFILE_HLS, source_sha256='c4c7f6be94d35604349ca0218e2ccb673a07844bf43d2b33a848c06e8e16be48')
+PROFILES = (PROFILE, PROFILE_5E, PROFILE_HLS, PROFILE_TIMED)
 
 
 def profile_for(source_root):
@@ -391,7 +393,27 @@ def write_receipt(path, receipt):
             os.unlink(temporary)
 
 
+def source_only(source_root):
+    """The source half of the audit, for an early answer before any build. The full audit still decides."""
+    try:
+        profile = profile_for(source_root)
+        source = read_bounded(Path(source_root) / profile['source_path'], 2 * 1024 * 1024)
+        if not source:
+            fail('SOURCE_EMPTY')
+        matched = markers_for_source(source, profile) is not None
+    except (AuditError, OSError) as error:
+        print('FAIL', error if isinstance(error, AuditError) else 'SOURCE_UNREADABLE', file=sys.stderr)
+        return 1
+    print('PASS MATCHED_REVIEWED' if matched else 'PASS NOT_APPLICABLE')
+    return 0
+
+
 def main(argv):
+    if argv[:1] == ['--source-only']:
+        if len(argv) != 3 or argv[1] != '--source-root':
+            print('FAIL ARGUMENT_INVALID', file=sys.stderr)
+            return 2
+        return source_only(argv[2])
     class QuietParser(argparse.ArgumentParser):
         def error(self, message):
             raise ValueError('invalid arguments')

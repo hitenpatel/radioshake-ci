@@ -317,6 +317,10 @@ jobs:
           set -euo pipefail
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s ci/.github/scripts -p test_check_capture_probe_release.py
 
+      # The Release probe audit runs after about 90 minutes of builds and tests. Fail on an unreviewed source now.
+      - name: Capture source has a reviewed probe profile
+        run: python3 ci/.github/scripts/check_capture_probe_release.py --source-only --source-root src
+
       - name: Region tables are generated from pinned inputs
         working-directory: src
         run: |
