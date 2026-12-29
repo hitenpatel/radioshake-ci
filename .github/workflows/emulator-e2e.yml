@@ -428,6 +428,10 @@ jobs:
           arch: x86_64
           target: google_apis
           profile: pixel_6
+          # RAD-119: default 2 cores on the 4-vCPU runner starved QEMU's qemud:adb
+          # pipe under SwiftShader (guest adbd write failed / host adb read failed);
+          # 4 cores lowered drops from 8/42 to 0/42 across Intel and AMD runners.
+          cores: 4
           disable-animations: true
           # The pinned runner starts the emulator via sh -c. Capture both streams
           # from boot. Keep the live output on stderr for the action's invalid
