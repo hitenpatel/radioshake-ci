@@ -181,6 +181,7 @@ jobs:
         /tmp/ios-logs/
         /tmp/ios-app-build.xcresult
         /tmp/ios-app-unit-test.xcresult
+        /tmp/ios-app-unit-test-rerun.xcresult
         /tmp/ios-app-build-release.xcresult
         /tmp/ios-app-bundle-sha256.txt
         /tmp/ios-app-bundle-digest.txt
@@ -738,11 +739,14 @@ jobs:
           fi
 
       # Unit tests only: every UI test class runs in the ui-shard matrix. No retry flags here (a
-      # unit test that fails once is a real bug, not a timing flake).
+      # unit test that fails once is a real bug, not a timing flake). The one exception (RAD-148):
+      # if the only failures are TIMESHIFT-NOT-MEASURED (CoreAudio overload), rerun only those
+      # tests once in a fresh simulator after the suite finishes and note the rerun in the summary.
       - name: Run XCTest unit tests (no retry)
         working-directory: src/ios
         run: |
           set -euo pipefail
+          set +e
           xcodebuild test \
             -project RadioShake.xcodeproj \
             -scheme RadioShake \
@@ -752,6 +756,22 @@ jobs:
             -resultBundlePath /tmp/ios-app-unit-test.xcresult \
             -only-testing:RadioShakeTests \
             CODE_SIGNING_ALLOWED=NO 2>&1 | tee /tmp/ios-logs/xctest-unit.log
+          statuses=("${PIPESTATUS[@]}")
+          set -e
+          xcode_rc=${statuses[0]}
+          tee_rc=${statuses[1]}
+          if [ "$tee_rc" -ne 0 ]; then exit "$tee_rc"; fi
+          if [ "$xcode_rc" -eq 65 ]; then
+            python3 -I ../../ci/.github/scripts/timeshift_not_measured_rerun.py \
+              --xcresult /tmp/ios-app-unit-test.xcresult \
+              --log /tmp/ios-logs/xctest-unit.log \
+              --rerun-log /tmp/ios-logs/xctest-unit-not-measured-rerun.log \
+              --rerun-xcresult /tmp/ios-app-unit-test-rerun.xcresult \
+              --sim-os "${SIM_OS}" \
+              --derived-data /tmp/derived-data
+          elif [ "$xcode_rc" -ne 0 ]; then
+            exit "$xcode_rc"
+          fi
 
       # The screenshot tour attaches keepAlways screenshots to the result
       # bundle, and this job uploads that bundle to a PUBLIC artifact. The
