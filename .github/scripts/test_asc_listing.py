@@ -883,19 +883,22 @@ class ApplyTextTests(ApplyTree):
 
     def on_sale(self, version="0.9.0", state="READY_FOR_SALE", field="appStoreState"):
         """The store holds one released version; the repo is at a newer one."""
-        self.w = World(self.m)
+        self.w, self.upload = World(self.m), FakeUpload()
         self.w.put_on_sale(version, state, field)
 
     def test_the_next_version_is_opened_beside_the_one_on_sale(self):
-        for inherits, state, field in ((True, "READY_FOR_SALE", "appStoreState"),
-                                       (False, "READY_FOR_SALE", "appStoreState"),
-                                       (True, "READY_FOR_DISTRIBUTION", "appVersionState")):
-            with self.subTest(inherits=inherits, state=state):
+        cases = [(inherits, state, field, older_state)
+                 for inherits, state, field in ((True, "READY_FOR_SALE", "appStoreState"),
+                                                (False, "READY_FOR_SALE", "appStoreState"),
+                                                (True, "READY_FOR_DISTRIBUTION", "appVersionState"))
+                 for older_state in ("REPLACED_WITH_NEW_VERSION", state)]  # Apple uses both for an earlier release
+        for inherits, state, field, older_state in cases:
+            with self.subTest(inherits=inherits, state=state, older_state=older_state):
                 self.on_sale(state=state, field=field)
                 self.w.inherits = inherits
                 # the replaced version comes first: the order of Apple's list must not matter
                 self.w.older.insert(0, {"id": "old", "attributes": {"versionString": "0.8.0",
-                                                                    field: "REPLACED_WITH_NEW_VERSION"}})
+                                                                    field: older_state}})
                 self.w.info_loc["attributes"]["subtitle"] = "Old subtitle"
                 self.w.loc["attributes"]["keywords"] = "old"
                 before = copy.deepcopy((self.w.live, self.w.older))
@@ -932,7 +935,7 @@ class ApplyTextTests(ApplyTree):
 
     def test_no_new_version_is_opened_while_another_one_is_in_flight(self):
         for state in ("WAITING_FOR_REVIEW", "IN_REVIEW", "PENDING_DEVELOPER_RELEASE", "PENDING_APPLE_RELEASE",
-                      "REMOVED_FROM_SALE", "READY_FOR_SALE", "UNKNOWN_NEW_STATE"):
+                      "REMOVED_FROM_SALE", "UNKNOWN_NEW_STATE"):
             with self.subTest(state=state):
                 self.on_sale()
                 self.w.older.append({"id": "other", "attributes": {"versionString": "0.9.5", "appStoreState": state}})
@@ -1007,13 +1010,18 @@ class ApplyTextTests(ApplyTree):
         self.assertEqual(done[("appStoreVersion", "build")], "skipped")
 
     def test_the_plan_compares_with_the_version_on_sale_not_an_older_one(self):
-        self.on_sale()
-        self.w.older.insert(0, {"id": "old", "attributes": {"versionString": "0.8.0",
-                                                            "appStoreState": "REPLACED_WITH_NEW_VERSION"}})
-        self.w.older_infos = [{"id": "old-info", "attributes": {"state": "REPLACED_WITH_NEW_VERSION"}}]
-        plan = {(c.resource, c.field): c.action for c in self.lst().plan(self.m, build="8")}
-        self.assertEqual(plan[("appStoreVersionLocalization", "description")], "unchanged")
-        self.assertEqual(plan[("appInfoLocalization", "subtitle")], "unchanged")
+        for live, older, state in (("0.9.0", "0.8.0", "REPLACED_WITH_NEW_VERSION"),
+                                   ("0.9.0", "0.8.0", "READY_FOR_SALE"), ("0.10.0", "0.9.0", "READY_FOR_SALE")):
+            with self.subTest(live=live, older=older, state=state):
+                self.on_sale(live)
+                self.w.older.insert(0, {"id": "old", "attributes": {"versionString": older, "appStoreState": state}})
+                self.w.older_infos = [{"id": "old-info", "attributes": {"state": "REPLACED_WITH_NEW_VERSION"}}]
+                lst = self.lst()
+                plan = {(c.resource, c.field): c.action for c in lst.plan(self.m, build="8")}
+                self.assertEqual(lst.snapshot(self.m).version["id"], "v0")
+                self.assertEqual(plan[("appStoreVersion", "versionString")], "created")
+                self.assertEqual(plan[("appStoreVersionLocalization", "description")], "unchanged")
+                self.assertEqual(plan[("appInfoLocalization", "subtitle")], "unchanged")
 
     def test_whats_new_is_written_to_the_next_version_and_planned_as_created(self):
         path = self.root / f"ios/appstore/listing/en-GB/whats_new_{self.m.version}.txt"
@@ -1036,6 +1044,11 @@ class ApplyTextTests(ApplyTree):
         self.assertFalse(a.opens_next_version(store(("1.2", "READY_FOR_SALE")), "1.2.0"))
         self.assertFalse(a.opens_next_version(
             store(("1.1.0", "READY_FOR_SALE"), ("1.3.0", "REPLACED_WITH_NEW_VERSION")), "1.2.0"))
+        self.assertTrue(a.opens_next_version(
+            store(("1.1.0", "READY_FOR_SALE"), ("1.0.0", "READY_FOR_SALE")), "1.2.0"))
+        self.assertFalse(a.opens_next_version(
+            store(("1.1.0", "READY_FOR_SALE"), ("1.3.0", "READY_FOR_SALE")), "1.2.0"))
+        self.assertFalse(a.opens_next_version(store(("1.1.0", "REPLACED_WITH_NEW_VERSION")), "1.2.0"))
         self.assertFalse(a.opens_next_version([], "1.0.0"))
 
     def test_release_type_is_set_to_manual_and_copyright_synced(self):

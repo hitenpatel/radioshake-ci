@@ -54,6 +54,8 @@ from asc_testflight import (  # noqa: E402
 
 EDITABLE_STATES = frozenset({"PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "METADATA_REJECTED"})
 # The version on sale, and the versions it replaced. A new version may be opened only beside these.
+# App Store Connect keeps READY_FOR_SALE on released versions that a newer one followed (seen 2027-01-01:
+# 1.1.0 and 1.0.0 both READY_FOR_SALE), so the live version is the on-sale one with the highest number.
 ON_SALE_STATES = frozenset({"READY_FOR_SALE", "READY_FOR_DISTRIBUTION"})
 REPLACED_STATES = frozenset({"REPLACED_WITH_NEW_VERSION"})
 PAGE_HOSTS = frozenset({"radioshake.media"})
@@ -436,10 +438,10 @@ def _version_key(text: Any) -> Optional[Tuple[int, ...]]:
 
 
 def opens_next_version(versions: List[Dict[str, Any]], wanted: str) -> bool:
-    """True when the store holds exactly one version on sale, nothing else but versions it replaced, and
+    """True when the store holds a version on sale, nothing else but released or replaced versions, and
     `wanted` is newer than all of them. Any version in review, pending or open makes this False."""
     states = [_state(v) for v in versions]
-    if sum(state in ON_SALE_STATES for state in states) != 1:
+    if not any(state in ON_SALE_STATES for state in states):
         return False
     if any(state not in ON_SALE_STATES | REPLACED_STATES for state in states):
         return False
@@ -520,7 +522,8 @@ class Listing:
         versions = self._all(f"/v1/apps/{app_id}/appStoreVersions", {"filter[platform]": "IOS"})
         s.versions = versions
         editable = [v for v in versions if _state(v) in EDITABLE_STATES]
-        on_sale = [v for v in versions if _state(v) in ON_SALE_STATES]
+        on_sale = sorted((v for v in versions if _state(v) in ON_SALE_STATES), reverse=True,
+                         key=lambda v: _version_key(_attrs(v).get("versionString")) or ())
         s.version = (editable or on_sale or versions or [None])[0]
         infos = self._all(f"/v1/apps/{app_id}/appInfos")
         s.info = ([i for i in infos if _state(i) in EDITABLE_STATES]
