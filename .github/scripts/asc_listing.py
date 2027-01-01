@@ -641,6 +641,8 @@ class Listing:
         lines.append("screenshotDisplayTypes present: " + (", ".join(s.set_types) or "none"))
         lines.append(f"appStoreState: {_state(s.version)}; territoryAvailabilities: "
                      f"{'(absent)' if s.territories is None else len(s.territories)}")
+        lines.append("versions in the store: " + (", ".join(
+            f"{scrub(str(_attrs(v).get('versionString')), 20)} {scrub(_state(v), 40)}" for v in s.versions) or "none"))
         return lines
 
     # -- preflight -------------------------------------------------------

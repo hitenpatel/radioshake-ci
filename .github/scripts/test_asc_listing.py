@@ -1562,6 +1562,15 @@ class MainTests(Tree):
         for secret in (DESCRIPTION, NOTES, PHONE, "FAKE-DESCRIPTION", "FAKE-NOTES", "fake,words"):
             self.assertNotIn(secret, out)
 
+    def test_plan_names_every_version_in_the_store_with_its_state(self):
+        self.w.older.append({"id": "old", "attributes": {"versionString": "0.8.0",
+                                                         "appStoreState": "REMOVED_FROM_SALE"}})
+        code, out = self.run_main(["plan", "--src", str(self.root)])
+        self.assertEqual(code, 0, out)
+        line = next(x for x in out.splitlines() if x.startswith("versions in the store: "))
+        self.assertIn("0.8.0 REMOVED_FROM_SALE", line)
+        self.assertIn(self.w.version["attributes"]["versionString"] + " ", line)
+
     def test_preflight_exit_codes_and_output(self):
         code, out = self.run_main(["preflight", "--src", str(self.root)])
         self.assertEqual(code, 0, out)
