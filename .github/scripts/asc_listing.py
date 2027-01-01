@@ -15,7 +15,9 @@ Modes (--src is a checkout of the private source repository)
   apply      Writes the listing (text, What's New when whats_new_<version>.txt exists, review
              detail, build, screenshots, attachments) and prints only
              unchanged/updated/created/deleted per field. Idempotent. Refuses any version that
-             is not in an editable state. Uploads go to Apple's reservation hosts only, with
+             is not in an editable state. When only the version on sale and older ones exist and
+             the repo's version is newer, it opens that new version first; the version on sale is
+             never written. Uploads go to Apple's reservation hosts only, with
              no credentials.
   iap-screenshots
              Creates or replaces each in-app purchase's App Review screenshot from the
@@ -51,6 +53,9 @@ from asc_testflight import (  # noqa: E402
 )
 
 EDITABLE_STATES = frozenset({"PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "METADATA_REJECTED"})
+# The version on sale, and the versions it replaced. A new version may be opened only beside these.
+ON_SALE_STATES = frozenset({"READY_FOR_SALE", "READY_FOR_DISTRIBUTION"})
+REPLACED_STATES = frozenset({"REPLACED_WITH_NEW_VERSION"})
 PAGE_HOSTS = frozenset({"radioshake.media"})
 PRIVACY_URL = "https://radioshake.media/privacy"
 TAKEDOWN_URL = "https://radioshake.media/stations-and-rights-holders/"
@@ -395,6 +400,7 @@ class Snapshot:
     """Everything read from App Store Connect for one app (GET only)."""
 
     app: Dict[str, Any]
+    versions: List[Dict[str, Any]]
     version: Optional[Dict[str, Any]] = None
     phased: Optional[Dict[str, Any]] = None
     loc: Optional[Dict[str, Any]] = None
@@ -413,12 +419,33 @@ class Snapshot:
     territories: Optional[List[Dict[str, Any]]] = None
 
     def __init__(self) -> None:
-        self.attachments, self.shots, self.set_types = [], [], []
+        self.versions, self.attachments, self.shots, self.set_types = [], [], [], []
 
 
 def _state(resource: Optional[Dict[str, Any]]) -> str:
     a = _attrs(resource)
     return str(a.get("appStoreState") or a.get("appVersionState") or a.get("state") or "UNKNOWN")
+
+
+def _version_key(text: Any) -> Optional[Tuple[int, ...]]:
+    """1.10 as (1, 10, 0), so versions compare by number; None when it is not one to three numbers."""
+    parts = str(text or "").split(".")
+    if len(parts) > 3 or not all(re.fullmatch(r"[0-9]{1,9}", part) for part in parts):
+        return None
+    return tuple([int(part) for part in parts] + [0] * (3 - len(parts)))
+
+
+def opens_next_version(versions: List[Dict[str, Any]], wanted: str) -> bool:
+    """True when the store holds exactly one version on sale, nothing else but versions it replaced, and
+    `wanted` is newer than all of them. Any version in review, pending or open makes this False."""
+    states = [_state(v) for v in versions]
+    if sum(state in ON_SALE_STATES for state in states) != 1:
+        return False
+    if any(state not in ON_SALE_STATES | REPLACED_STATES for state in states):
+        return False
+    key = _version_key(wanted)
+    known = [_version_key(_attrs(v).get("versionString")) for v in versions]
+    return key is not None and None not in known and all(key > other for other in known if other)
 
 
 _ID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
@@ -491,10 +518,13 @@ class Listing:
         s.app = self._app()
         app_id = s.app["id"]
         versions = self._all(f"/v1/apps/{app_id}/appStoreVersions", {"filter[platform]": "IOS"})
+        s.versions = versions
         editable = [v for v in versions if _state(v) in EDITABLE_STATES]
-        s.version = (editable or versions or [None])[0]
+        on_sale = [v for v in versions if _state(v) in ON_SALE_STATES]
+        s.version = (editable or on_sale or versions or [None])[0]
         infos = self._all(f"/v1/apps/{app_id}/appInfos")
-        s.info = ([i for i in infos if _state(i) in EDITABLE_STATES] or infos or [None])[0]
+        s.info = ([i for i in infos if _state(i) in EDITABLE_STATES]
+                  or [i for i in infos if _state(i) in ON_SALE_STATES] or infos or [None])[0]
         if s.version:
             vid = s.version["id"]
             s.phased = self._one(f"/v1/appStoreVersions/{vid}/appStoreVersionPhasedRelease")
@@ -542,17 +572,23 @@ class Listing:
     def _plan(self, m: Manifest, s: Snapshot, build: Optional[str]) -> List[Change]:
         out: List[Change] = []
         v = _attrs(s.version)
+        # A new version starts from the one on sale, so everything below is compared with that one.
+        new = opens_next_version(s.versions, m.version)
         for field, local in (("versionString", m.version), ("releaseType", m.release_type),
                              ("copyright", m.copyright)):
-            self._cmp(out, "appStoreVersion", field, bool(s.version), v.get(field), local)
-        if not s.build:
+            self._cmp(out, "appStoreVersion", field, bool(s.version) and not new, v.get(field), local)
+        if new:
+            out.append(Change("appStoreVersion", "build", "skipped" if build is None else "created"))
+        elif not s.build:
             out.append(Change("appStoreVersion", "build", "created"))
         else:
             wrong = build is not None and _attrs(s.build).get("version") != build
             out.append(Change("appStoreVersion", "build", "updated" if wrong else "unchanged"))
         loc = _attrs(s.loc)
         for field, local in loc_wanted(m):
-            self._cmp(out, "appStoreVersionLocalization", field, bool(s.loc), loc.get(field), local)
+            # Apple leaves What's New empty on a new version.
+            present = bool(s.loc) and not (new and field == "whatsNew")
+            self._cmp(out, "appStoreVersionLocalization", field, present, loc.get(field), local)
         info_loc = _attrs(s.info_loc)
         for field in ("name", "subtitle"):
             self._cmp(out, "appInfoLocalization", field, bool(s.info_loc), info_loc.get(field), m.fields[field])
@@ -922,8 +958,18 @@ class Listing:
             raise AscError(f"build {scrub(number, 12)} is expired")
         return build
 
+    def _require_editable_info(self, m: Manifest, s: Snapshot, info_wanted: List[Tuple[str, Any]]) -> None:
+        """The name, subtitle and category live on the app information record; refuse when it is locked."""
+        if (s.category or {}).get("id") == m.primary_category and not self._pending(s.info_loc, info_wanted):
+            return
+        if s.info is None:
+            raise AscError("no app information record exists")
+        if _state(s.info) not in EDITABLE_STATES:
+            raise AscError(f"app information state {scrub(_state(s.info), 40)} is not editable")
+
     def apply(self, m: Manifest, build: Optional[str] = None) -> List[Change]:
-        """Make App Store Connect match the repo. Refusals happen before the first write; a second
+        """Make App Store Connect match the repo. Refusals happen before the first write, except
+        that a newly opened version is read back and checked before anything is written to it; a second
         run with nothing changed sends no write. Never touches the attestations, price, availability,
         phased release, the review phone or submission."""
         if not SCREENSHOTS_MIN <= len(m.screenshots) <= SCREENSHOTS_MAX:
@@ -932,26 +978,25 @@ class Listing:
         s = self.snapshot(m)
         app_id = s.app["id"]
         chosen = self._choose_build(app_id, m, build)
-        if s.version and _state(s.version) not in EDITABLE_STATES:
+        opens_next = opens_next_version(s.versions, m.version)
+        if s.version and _state(s.version) not in EDITABLE_STATES and not opens_next:
             raise AscError(f"version state {scrub(_state(s.version), 40)} is not editable "
                            f"({', '.join(sorted(EDITABLE_STATES))})")
         info_wanted = [("name", m.fields["name"]), ("subtitle", m.fields["subtitle"])]
-        category_differs = (s.category or {}).get("id") != m.primary_category
-        if category_differs or self._pending(s.info_loc, info_wanted):
-            if s.info is None:
-                raise AscError("no app information record exists")
-            if _state(s.info) not in EDITABLE_STATES:
-                raise AscError(f"app information state {scrub(_state(s.info), 40)} is not editable")
+        if not opens_next:  # Apple opens an editable app information record together with the new version
+            self._require_editable_info(m, s, info_wanted)
 
         changes: List[Change] = []
         version_wanted = [("versionString", m.version), ("releaseType", m.release_type), ("copyright", m.copyright)]
-        if s.version is None:
+        if s.version is None or opens_next:
             self._write("POST", "/v1/appStoreVersions", self._body(
                 "appStoreVersions", {"platform": "IOS", **dict(version_wanted)}, app=("apps", app_id)))
             changes.extend(Change("appStoreVersion", key, "created") for key, _ in version_wanted)
             s = self.snapshot(m)  # a new version can arrive with children: compare against what is there now
-            if s.version is None:
-                raise AscError("the created App Store version was not found on re-read")
+            if s.version is None or _state(s.version) not in EDITABLE_STATES \
+                    or _attrs(s.version).get("versionString") != m.version:
+                raise AscError("the created App Store version was not found on re-read; run apply again")
+            self._require_editable_info(m, s, info_wanted)
         else:
             pending = self._pending(s.version, version_wanted)
             if pending:
@@ -959,6 +1004,7 @@ class Listing:
                             self._patch_body("appStoreVersions", s.version["id"], pending))
             self._record(changes, "appStoreVersion", s.version, version_wanted, pending)
         vid = s.version["id"]
+        category_differs = (s.category or {}).get("id") != m.primary_category
 
         if chosen is None:
             changes.append(Change("appStoreVersion", "build", "unchanged" if s.build else "skipped"))

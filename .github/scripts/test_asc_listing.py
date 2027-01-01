@@ -2,6 +2,7 @@
 Run: python3 -m unittest discover -s .github/scripts
 
 The repository is public: every text below is fake. Nothing here may echo a real listing."""
+import copy
 import contextlib
 import hashlib
 import io
@@ -206,6 +207,12 @@ class World:
         self.catalog = [
             {"id": "b1", "number": "7", "state": "VALID", "expired": False, "marketing": m.version},
             {"id": "b2", "number": "8", "state": "VALID", "expired": False, "marketing": m.version}]
+        self.older = []  # versions beside self.version, e.g. the one on sale
+        self.older_infos = []
+        self.live = None  # the records of the version on sale, see put_on_sale()
+        self.info_opens = True  # Apple opens an editable app information record with a new version
+        self.inherits = True  # a new version starts with the listing of the one on sale
+        self.hide_new_version = False
         self.unexpected = []
         self.counter = 0
         self.fail_delivery = set()
@@ -217,6 +224,21 @@ class World:
             a.PRIVACY_URL: Page(200, "We use ShazamKit to identify songs."),
             a.TAKEDOWN_URL: Page(200, "Rights holders: contact us"),
         }
+
+    def put_on_sale(self, version, state, field="appStoreState"):
+        """One released version with its own records (ids ending in 0) and nothing open. write() knows none
+        of those ids, so any write to the page on sale shows up in `unexpected`."""
+        self.live = copy.deepcopy({"loc": self.loc, "detail": self.detail, "set": self.set, "shots": self.shots,
+                                   "attachments": self.attachments, "build": self.build, "info": self.info,
+                                   "info_loc": self.info_loc})
+        for key, new_id in (("loc", "l0"), ("detail", "rd0"), ("set", "s0"), ("info", "i0"), ("info_loc", "il0")):
+            self.live[key]["id"] = new_id
+        for asset in self.live["shots"] + self.live["attachments"]:
+            asset["id"] = "live-" + asset["id"]
+        self.live["info"]["attributes"] = {field if field != "appVersionState" else "state": state}
+        self.older = [{"id": "v0", "attributes": {"versionString": version, field: state, "releaseType": "MANUAL",
+                                                  "copyright": self.m.copyright, "platform": "IOS"}}]
+        self.version = None
 
     def builds_body(self):
         return {"data": [{"id": b["id"], "attributes": {"version": b["number"], "processingState": b["state"],
@@ -230,10 +252,13 @@ class World:
     def routes(self):
         r = {}
         r[("GET", "/v1/apps")] = {"data": [self.app]}
-        r[("GET", "/v1/apps/app1/appStoreVersions")] = {"data": [self.version] if self.version else []}
+        r[("GET", "/v1/apps/app1/appStoreVersions")] = {
+            "data": ([self.version] if self.version and not self.hide_new_version else []) + self.older}
         r[("GET", "/v1/appStoreVersions/v1/appStoreVersionPhasedRelease")] = {"data": self.phased}
         r[("GET", "/v1/appStoreVersions/v1/appStoreVersionLocalizations")] = {"data": [self.loc] if self.loc else []}
-        r[("GET", "/v1/apps/app1/appInfos")] = {"data": [self.info]}
+        opened = not self.live or (self.version and self.info_opens)
+        r[("GET", "/v1/apps/app1/appInfos")] = {
+            "data": self.older_infos + ([self.live["info"]] if self.live else []) + ([self.info] if opened else [])}
         r[("GET", "/v1/appInfos/i1/appInfoLocalizations")] = {"data": [self.info_loc] if self.info_loc else []}
         r[("GET", "/v1/appInfos/i1/primaryCategory")] = {"data": self.category}
         r[("GET", "/v1/appInfos/i1/ageRatingDeclaration")] = {"data": self.age}
@@ -248,6 +273,19 @@ class World:
         r[("GET", "/v1/apps/app1/appPriceSchedule")] = {"data": self.price}
         r[("GET", "/v1/apps/app1/appAvailabilityV2")] = {"data": {"id": "av1"}}
         r[("GET", "/v2/appAvailabilities/av1/territoryAvailabilities")] = {"data": self.terr}
+        if self.live:
+            live = self.live
+            r[("GET", "/v1/appStoreVersions/v0/appStoreVersionPhasedRelease")] = {"data": None}
+            r[("GET", "/v1/appStoreVersions/v0/appStoreVersionLocalizations")] = {"data": [live["loc"]]}
+            r[("GET", "/v1/appStoreVersions/v0/appStoreReviewDetail")] = {"data": live["detail"]}
+            r[("GET", "/v1/appStoreVersions/v0/build")] = {"data": live["build"]}
+            r[("GET", f"/v1/builds/{live['build']['id']}/preReleaseVersion")] = {"data": self.pre}
+            r[("GET", "/v1/appStoreReviewDetails/rd0/appStoreReviewAttachments")] = {"data": live["attachments"]}
+            r[("GET", "/v1/appStoreVersionLocalizations/l0/appScreenshotSets")] = {"data": [live["set"]]}
+            r[("GET", "/v1/appScreenshotSets/s0/appScreenshots")] = {"data": live["shots"]}
+            r[("GET", "/v1/appInfos/i0/appInfoLocalizations")] = {"data": [live["info_loc"]]}
+            r[("GET", "/v1/appInfos/i0/primaryCategory")] = {"data": self.category}
+            r[("GET", "/v1/appInfos/i0/ageRatingDeclaration")] = {"data": self.age}
         return r
 
     def http(self) -> FakeHttp:
@@ -314,6 +352,13 @@ class World:
         data = (body or {}).get("data")
         attrs = dict(data.get("attributes") or {}) if isinstance(data, dict) else {}
         rels = (data.get("relationships") or {}) if isinstance(data, dict) else {}
+        if (method, path) == ("POST", "/v1/appStoreVersions") and self.live:
+            self.version = {"id": "v1", "attributes": {**attrs, "appStoreState": "PREPARE_FOR_SUBMISSION"}}
+            self.build = None
+            if not self.inherits:
+                self.loc = self.detail = self.set = None
+                self.attachments, self.shots = [], []
+            return 201, {"data": self.version}
         if (method, path) == ("POST", "/v1/appStoreVersions"):
             self.version = {"id": "v1", "attributes": {**attrs, "appStoreState": "PREPARE_FOR_SUBMISSION"}}
             self.phased = self.loc = self.detail = self.set = self.build = None
@@ -835,6 +880,163 @@ class ApplyTextTests(ApplyTree):
         self.assertEqual(data["relationships"]["app"]["data"], {"type": "apps", "id": "app1"})
         self.assertEqual(plan[("appStoreVersion", "versionString")], "created")
         self.assertEqual(self.w.version["attributes"]["versionString"], self.m.version)
+
+    def on_sale(self, version="0.9.0", state="READY_FOR_SALE", field="appStoreState"):
+        """The store holds one released version; the repo is at a newer one."""
+        self.w = World(self.m)
+        self.w.put_on_sale(version, state, field)
+
+    def test_the_next_version_is_opened_beside_the_one_on_sale(self):
+        for inherits, state, field in ((True, "READY_FOR_SALE", "appStoreState"),
+                                       (False, "READY_FOR_SALE", "appStoreState"),
+                                       (True, "READY_FOR_DISTRIBUTION", "appVersionState")):
+            with self.subTest(inherits=inherits, state=state):
+                self.on_sale(state=state, field=field)
+                self.w.inherits = inherits
+                # the replaced version comes first: the order of Apple's list must not matter
+                self.w.older.insert(0, {"id": "old", "attributes": {"versionString": "0.8.0",
+                                                                    field: "REPLACED_WITH_NEW_VERSION"}})
+                self.w.info_loc["attributes"]["subtitle"] = "Old subtitle"
+                self.w.loc["attributes"]["keywords"] = "old"
+                before = copy.deepcopy((self.w.live, self.w.older))
+                lst, plan = self.apply("8")
+                writes = self.writes(lst)
+                self.assertEqual((writes[0][0], writes[0][1]), ("POST", "/v1/appStoreVersions"))
+                self.assertEqual(writes[0][3]["data"]["attributes"], {
+                    "platform": "IOS", "versionString": self.m.version, "releaseType": "MANUAL",
+                    "copyright": self.m.copyright})
+                self.assertEqual(len([c for c in writes if c[1] == "/v1/appStoreVersions"]), 1)
+                self.assertEqual(self.w.unexpected, [])
+                self.assertEqual((self.w.live, self.w.older), before)
+                for live_id in ("v0", "l0", "rd0", "s0", "i0", "il0", "live-"):
+                    self.assertFalse([c for c in writes if f"/{live_id}" in c[1] or f'"{live_id}' in json.dumps(c[3])],
+                                     live_id)
+                self.assertEqual(self.w.version["attributes"]["versionString"], self.m.version)
+                self.assertEqual(self.w.build["id"], "b2")
+                self.assertEqual(self.w.loc["attributes"]["keywords"], self.m.fields["keywords"])
+                self.assertEqual(self.w.info_loc["attributes"]["subtitle"], self.m.fields["subtitle"])
+                self.assertEqual(plan[("appStoreVersion", "versionString")], "created")
+                self.assertEqual(plan[("appStoreVersion", "build")], "created")
+                again, _ = self.apply("8")
+                self.assertNoWrites(again)
+
+    def test_a_version_that_is_not_newer_is_never_opened(self):
+        for version in (self.m.version, "99.0.0", "not.a.version", None):
+            with self.subTest(version=version):
+                self.on_sale(version)
+                lst = self.lst()
+                with self.assertRaises(t.AscError) as ctx:
+                    lst.apply(self.m, "8")
+                self.assertIn("READY_FOR_SALE", str(ctx.exception))
+                self.assertNoWrites(lst)
+
+    def test_no_new_version_is_opened_while_another_one_is_in_flight(self):
+        for state in ("WAITING_FOR_REVIEW", "IN_REVIEW", "PENDING_DEVELOPER_RELEASE", "PENDING_APPLE_RELEASE",
+                      "REMOVED_FROM_SALE", "READY_FOR_SALE", "UNKNOWN_NEW_STATE"):
+            with self.subTest(state=state):
+                self.on_sale()
+                self.w.older.append({"id": "other", "attributes": {"versionString": "0.9.5", "appStoreState": state}})
+                lst = self.lst()
+                with self.assertRaises(t.AscError):
+                    lst.apply(self.m, "8")
+                self.assertNoWrites(lst)
+
+    def test_a_bad_build_is_refused_before_the_next_version_is_opened(self):
+        self.on_sale()
+        self.w.catalog[1]["state"] = "PROCESSING"
+        lst = self.lst()
+        with self.assertRaises(t.AscError):
+            lst.apply(self.m, "8")
+        self.assertNoWrites(lst)
+
+    def test_a_new_version_that_cannot_be_read_back_stops_before_any_other_write(self):
+        self.on_sale()
+        self.w.loc["attributes"]["keywords"] = "old"
+        original = self.w.write
+
+        def write(method, path, body):
+            answer = original(method, path, body)
+            self.w.hide_new_version = True
+            return answer
+        self.w.write = write
+        lst = self.lst()
+        with self.assertRaises(t.AscError) as ctx:
+            lst.apply(self.m, "8")
+        self.assertIn("run apply again", str(ctx.exception))
+        self.assertEqual([c[1] for c in self.writes(lst)], ["/v1/appStoreVersions"])
+        self.w.hide_new_version, self.w.write = False, original
+        lst, _ = self.apply("8")
+        self.assertNotIn("/v1/appStoreVersions", [c[1] for c in self.writes(lst)])
+        self.assertEqual(self.w.loc["attributes"]["keywords"], self.m.fields["keywords"])
+
+    def test_a_read_back_with_another_version_string_stops_before_any_other_write(self):
+        self.on_sale()
+        original = self.w.write
+
+        def write(method, path, body):
+            answer = original(method, path, body)
+            self.w.version["attributes"]["versionString"] = "7.7.7"
+            return answer
+        self.w.write = write
+        lst = self.lst()
+        with self.assertRaises(t.AscError):
+            lst.apply(self.m, "8")
+        self.assertEqual([c[1] for c in self.writes(lst)], ["/v1/appStoreVersions"])
+
+    def test_a_locked_app_information_record_stops_after_the_version_is_opened(self):
+        self.on_sale()
+        self.w.info_opens = False
+        self.w.live["info_loc"]["attributes"]["subtitle"] = "Old subtitle"
+        lst = self.lst()
+        with self.assertRaises(t.AscError) as ctx:
+            lst.apply(self.m, "8")
+        self.assertIn("app information state", str(ctx.exception))
+        self.assertEqual([c[1] for c in self.writes(lst)], ["/v1/appStoreVersions"])
+
+    def test_plan_says_the_next_version_is_created_and_writes_nothing(self):
+        self.on_sale()
+        lst = self.lst()
+        plan = {(c.resource, c.field): c.action for c in lst.plan(self.m, build="8")}
+        self.assertNoWrites(lst)
+        for field in ("versionString", "releaseType", "copyright", "build"):
+            self.assertEqual(plan[("appStoreVersion", field)], "created")
+        self.assertEqual(plan[("appStoreVersionLocalization", "keywords")], "unchanged")
+        plan = {(c.resource, c.field): c.action for c in self.lst().plan(self.m)}
+        self.assertEqual(plan[("appStoreVersion", "build")], "skipped")
+        lst, done = self.apply(None)
+        self.assertEqual(done[("appStoreVersion", "build")], "skipped")
+
+    def test_the_plan_compares_with_the_version_on_sale_not_an_older_one(self):
+        self.on_sale()
+        self.w.older.insert(0, {"id": "old", "attributes": {"versionString": "0.8.0",
+                                                            "appStoreState": "REPLACED_WITH_NEW_VERSION"}})
+        self.w.older_infos = [{"id": "old-info", "attributes": {"state": "REPLACED_WITH_NEW_VERSION"}}]
+        plan = {(c.resource, c.field): c.action for c in self.lst().plan(self.m, build="8")}
+        self.assertEqual(plan[("appStoreVersionLocalization", "description")], "unchanged")
+        self.assertEqual(plan[("appInfoLocalization", "subtitle")], "unchanged")
+
+    def test_whats_new_is_written_to_the_next_version_and_planned_as_created(self):
+        path = self.root / f"ios/appstore/listing/en-GB/whats_new_{self.m.version}.txt"
+        path.write_text("FAKE-WHATS-NEW same words as last time\n")
+        self.m = a.load_manifest(self.root)
+        self.on_sale()
+        self.w.live["loc"]["attributes"]["whatsNew"] = "FAKE-WHATS-NEW same words as last time"
+        plan = {(c.resource, c.field): c.action for c in self.lst().plan(self.m, build="8")}
+        self.assertEqual(plan[("appStoreVersionLocalization", "whatsNew")], "created")
+        self.apply("8")
+        self.assertEqual(self.w.loc["attributes"]["whatsNew"], "FAKE-WHATS-NEW same words as last time")
+
+    def test_versions_are_compared_by_number(self):
+        def store(*pairs):
+            return [{"id": str(i), "attributes": {"versionString": v, "appStoreState": st}}
+                    for i, (v, st) in enumerate(pairs)]
+        self.assertTrue(a.opens_next_version(store(("1.9.0", "READY_FOR_SALE")), "1.10.0"))
+        self.assertTrue(a.opens_next_version(store(("1.9", "READY_FOR_SALE")), "1.9.1"))
+        self.assertFalse(a.opens_next_version(store(("1.10.0", "READY_FOR_SALE")), "1.9.0"))
+        self.assertFalse(a.opens_next_version(store(("1.2", "READY_FOR_SALE")), "1.2.0"))
+        self.assertFalse(a.opens_next_version(
+            store(("1.1.0", "READY_FOR_SALE"), ("1.3.0", "REPLACED_WITH_NEW_VERSION")), "1.2.0"))
+        self.assertFalse(a.opens_next_version([], "1.0.0"))
 
     def test_release_type_is_set_to_manual_and_copyright_synced(self):
         self.w.version["attributes"].update({"releaseType": "AFTER_APPROVAL", "copyright": "old"})
